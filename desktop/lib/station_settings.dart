@@ -1,0 +1,606 @@
+import 'dart:async';
+
+import 'package:material_ui/material_ui.dart';
+
+import 'bridge.dart';
+
+class StationSettingsDialog extends StatefulWidget {
+  const StationSettingsDialog({
+    super.key,
+    required this.current,
+    required this.remote,
+    required this.connection,
+  });
+
+  final StationMessage current;
+  final bool remote;
+  final StationConnection connection;
+
+  @override
+  State<StationSettingsDialog> createState() => _StationSettingsDialogState();
+}
+
+class _StationSettingsDialogState extends State<StationSettingsDialog> {
+  final _forms = List.generate(4, (_) => GlobalKey<FormState>());
+  late final _preferences = _copy(widget.current, 'preferences');
+  late final _observer = _copy(widget.current, 'observer');
+  late final _rotator = _copy(widget.current, 'rotator');
+  late final _wrap = _copy(_rotator, 'cableWrap');
+  late final _rig = _copy(_preferences, 'rigctld');
+  late final _mount = _copy(_preferences, 'rotctld');
+  int _section = 0;
+  bool _gridEntry = false;
+  StreamSubscription<StationMessage>? _events;
+  StationMessage _choices = const {};
+  final _tests = <String, String>{};
+  final _testing = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    if (!widget.remote) {
+      _events = widget.connection.events.listen(_receive);
+      widget.connection.send({'command': 'hamlibChoices'});
+    }
+  }
+
+  @override
+  void dispose() {
+    unawaited(_events?.cancel());
+    super.dispose();
+  }
+
+  void _receive(StationMessage event) {
+    if (!mounted) return;
+    if (event['type'] == 'hamlibChoices') setState(() => _choices = event);
+    if (event['type'] != 'hamlibTest') return;
+    final daemon = event['daemon'] as String;
+    if (!_testing.contains(daemon)) return;
+    setState(() {
+      _testing.remove(daemon);
+      _tests[daemon] = switch (event) {
+        {'error': final String error} => error,
+        {'model': final String model, 'frequencyHz': final num hz} =>
+          'Connected to $model · ${(hz / 1e6).toStringAsFixed(6)} MHz',
+        {
+          'model': final String model,
+          'azimuthDeg': final num az,
+          'elevationDeg': final num el,
+        } =>
+          'Connected to $model · Az ${az.toStringAsFixed(1)}° · El ${el.toStringAsFixed(1)}°',
+        _ => 'Connected to ${event['model']}',
+      };
+      if (event['pttType'] case final String type) {
+        _tests[daemon] = '${_tests[daemon]} · PTT $type';
+      }
+    });
+  }
+
+  StationMessage _copy(StationMessage map, String key) =>
+      Map<String, dynamic>.of(map[key] as StationMessage? ?? const {});
+
+  void _apply() {
+    final count = widget.remote ? 1 : _forms.length;
+    for (var index = 0; index < count; index++) {
+      if (_forms[index].currentState!.validate()) continue;
+      setState(() => _section = index);
+      return;
+    }
+    for (final key in _forms.take(count)) {
+      key.currentState!.save();
+    }
+    if (!widget.remote) {
+      _preferences['rigctld'] = _rig;
+      _preferences['rotctld'] = _mount;
+      if (_wrap.isNotEmpty) _rotator['cableWrap'] = _wrap;
+      if (!_gridEntry) _observer.remove('grid');
+    }
+    Navigator.pop(context, <String, dynamic>{
+      'preferences': _preferences,
+      if (!widget.remote && _observer.isNotEmpty) 'observer': _observer,
+      if (!widget.remote) 'rotator': _rotator,
+    });
+  }
+
+  Widget _number(
+    StationMessage values,
+    String key,
+    String label,
+    num? fallback,
+    num min,
+    num max, {
+    String? unit,
+    bool whole = false,
+    bool optional = false,
+  }) {
+    return TextFormField(
+      initialValue: (values[key] ?? fallback)?.toString(),
+      decoration: InputDecoration(labelText: label, suffixText: unit),
+      keyboardType: TextInputType.numberWithOptions(
+        decimal: !whole,
+        signed: min < 0,
+      ),
+      validator: (value) {
+        final input = value?.trim() ?? '';
+        if (optional && input.isEmpty) return null;
+        final number = whole ? int.tryParse(input) : double.tryParse(input);
+        if (number == null ||
+            !number.isFinite ||
+            number < min ||
+            number > max) {
+          return 'Enter ${whole ? 'a whole number from' : 'a value from'} $min to $max';
+        }
+        return null;
+      },
+      onSaved: (value) {
+        final input = value!.trim();
+        values[key] = whole ? int.tryParse(input) : double.tryParse(input);
+        if (values[key] == null) values.remove(key);
+      },
+    );
+  }
+
+  Widget _text(
+    StationMessage values,
+    String key,
+    String label,
+    String fallback, {
+    String? helper,
+    String? Function(String)? validate,
+  }) => TextFormField(
+    initialValue: values[key] as String? ?? fallback,
+    decoration: InputDecoration(labelText: label, helperText: helper),
+    validator: (value) => validate?.call(value?.trim() ?? ''),
+    onChanged: (value) => values[key] = value.trim(),
+    onSaved: (value) => values[key] = value!.trim(),
+  );
+
+  Widget _choice(
+    String key,
+    String label,
+    String fallback,
+    Map<String, String> labels,
+  ) => DropdownButtonFormField<String>(
+    initialValue: _preferences[key] as String? ?? fallback,
+    isExpanded: true,
+    decoration: InputDecoration(labelText: label),
+    items: [
+      for (final entry in labels.entries)
+        DropdownMenuItem(
+          value: entry.key,
+          child: Text(entry.value, overflow: TextOverflow.ellipsis),
+        ),
+    ],
+    onChanged: (value) => setState(() => _preferences[key] = value),
+  );
+
+  Widget _daemonDropdown<T>(
+    StationMessage values,
+    String key,
+    String label,
+    T current,
+    Map<T, String> choices, {
+    String? Function(T)? validate,
+  }) => DropdownMenuFormField<T>(
+    initialSelection: current,
+    expandedInsets: EdgeInsets.zero,
+    menuHeight: 300,
+    label: Text(label),
+    requestFocusOnTap: true,
+    enableFilter: true,
+    dropdownMenuEntries: [
+      for (final item in choices.entries)
+        DropdownMenuEntry(value: item.key, label: item.value),
+    ],
+    validator: (value) =>
+        value == null ? 'Choose a value' : validate?.call(value),
+    onSelected: (value) => values[key] = value,
+    onSaved: (value) => values[key] = value,
+  );
+
+  Widget _panel(int index, List<Widget> fields) => SingleChildScrollView(
+    padding: const EdgeInsets.fromLTRB(3, 6, 7, 5),
+    child: Form(
+      key: _forms[index],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          for (final field in fields)
+            Padding(padding: const EdgeInsets.only(bottom: 6), child: field),
+        ],
+      ),
+    ),
+  );
+
+  String? _addressError(String input, bool autoStart) {
+    final match = RegExp(
+      r'^(\[[\da-f:.]+\]|[\da-z.-]+):(\d+)$',
+      caseSensitive: false,
+    ).firstMatch(input);
+    final port = match == null ? 0 : int.tryParse(match.group(2)!) ?? 0;
+    if (port < 1 || port > 65535) return 'Enter a host and port';
+    if (autoStart &&
+        ![
+          '127.0.0.1',
+          'localhost',
+          '[::1]',
+        ].contains(match!.group(1)!.toLowerCase())) {
+      return 'Automatic startup requires a local address';
+    }
+    return null;
+  }
+
+  List<Widget> _daemon({required bool radio}) {
+    final values = radio ? _rig : _mount;
+    final name = radio ? 'rigctld' : 'rotctld';
+    final addressKey = radio ? 'radioAddress' : 'rotatorAddress';
+    final defaultAddress = radio ? '127.0.0.1:4532' : '127.0.0.1:4533';
+    final autoStart = values['autoStart'] == true;
+    final status =
+        (widget.current['daemonStatus'] as Map<String, String>? ??
+        const {})[name];
+    final model = (values['model'] as num?)?.toInt() ?? (radio ? 1020 : 603);
+    final baud = (values['baud'] as num?)?.toInt() ?? (radio ? 38400 : 115200);
+    final serial = values['serial'] as String? ?? '';
+    final models = <int, String>{
+      1020: 'Yaesu FT-817 / FT-817ND · 1020',
+      603: 'Yaesu GS-232B · 603',
+    };
+    models.remove(radio ? 603 : 1020);
+    for (final item in _choices[name] as List? ?? const []) {
+      final id = item['id'] as int;
+      models.putIfAbsent(id, () => "${item['label']} · $id");
+    }
+    models.putIfAbsent(model, () => 'Configured model · $model');
+    final rates = {
+      1200,
+      2400,
+      4800,
+      9600,
+      14400,
+      19200,
+      38400,
+      57600,
+      115200,
+      230400,
+      460800,
+      921600,
+      baud,
+    }.toList()..sort();
+    final devices = <String>{
+      for (final port in _choices['serial'] as List? ?? const [])
+        port as String,
+      if (serial.isNotEmpty) serial,
+    };
+    return [
+      Text(name, style: Theme.of(context).textTheme.titleMedium),
+      _text(
+        _preferences,
+        addressKey,
+        radio ? 'Radio address' : 'Rotator address',
+        defaultAddress,
+        validate: (value) => _addressError(value, autoStart),
+      ),
+      OutlinedButton(
+        onPressed: _testing.contains(name)
+            ? null
+            : () {
+                final address =
+                    _preferences[addressKey] as String? ?? defaultAddress;
+                final problem = _addressError(address, false);
+                setState(() {
+                  if (problem == null) _testing.add(name);
+                  _tests[name] = problem ?? 'Checking $address…';
+                });
+                if (problem == null) {
+                  widget.connection.send({
+                    'command': 'testHamlib',
+                    'daemon': name,
+                    'address': address,
+                  });
+                }
+              },
+        child: Text('Test $name connection'),
+      ),
+      if (_tests[name] case final result?) Text(result, semanticsLabel: result),
+      SwitchListTile(
+        contentPadding: EdgeInsets.zero,
+        dense: true,
+        title: Text('Start $name automatically'),
+        subtitle: Text(status ?? 'Check the port when Satellite Station opens'),
+        value: autoStart,
+        onChanged: (value) => setState(() => values['autoStart'] = value),
+      ),
+      _text(
+        values,
+        'executable',
+        '$name executable',
+        '',
+        helper: 'Blank uses bundled Hamlib or searches PATH',
+      ),
+      _daemonDropdown(values, 'model', '$name Hamlib model ID', model, models),
+      _daemonDropdown(
+        values,
+        'serial',
+        '$name serial device',
+        serial,
+        {
+          '': 'Select a serial device',
+          for (final device in devices) device: device,
+        },
+        validate: (value) =>
+            autoStart && (value.isEmpty || value.startsWith('-'))
+            ? 'Enter the local serial device'
+            : null,
+      ),
+      _daemonDropdown(values, 'baud', '$name baud rate', baud, {
+        for (final rate in rates) rate: rate.toString(),
+      }),
+      if (radio)
+        SwitchListTile(
+          dense: true,
+          contentPadding: EdgeInsets.zero,
+          title: const Text('Enable CAT PTT'),
+          subtitle: const Text(
+            'Applies when Satellite Station starts a new local rigctld',
+          ),
+          value: values['catPtt'] == true,
+          onChanged: (enabled) => setState(() => values['catPtt'] = enabled),
+        ),
+    ];
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final remote = widget.remote;
+    return AlertDialog(
+      title: const Text('Station settings'),
+      titlePadding: const EdgeInsets.fromLTRB(20, 14, 20, 5),
+      contentPadding: const EdgeInsets.fromLTRB(20, 5, 20, 0),
+      actionsPadding: const EdgeInsets.fromLTRB(18, 5, 18, 10),
+      content: SizedBox(
+        width: 470,
+        height: 360,
+        child: Column(
+          children: [
+            if (!remote)
+              SingleChildScrollView(
+                scrollDirection: Axis.horizontal,
+                child: Row(
+                  children: [
+                    for (final (index, title) in [
+                      'Tracking',
+                      'Observer',
+                      'Hamlib',
+                      'Rotator',
+                    ].indexed)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 5),
+                        child: ChoiceChip(
+                          visualDensity: VisualDensity.compact,
+                          materialTapTargetSize:
+                              MaterialTapTargetSize.shrinkWrap,
+                          label: Text(title),
+                          selected: _section == index,
+                          onSelected: (_) => setState(() => _section = index),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            Expanded(
+              child: IndexedStack(
+                index: _section,
+                sizing: StackFit.expand,
+                children: [
+                  _panel(0, [
+                    if (!remote)
+                      _choice(
+                        'catMode',
+                        'CAT operating mode',
+                        'receive',
+                        const {
+                          'receive': 'Receive only',
+                          'split': 'Split VFOs',
+                          'single': 'Single VFO with Prepare TX (FT-817ND)',
+                        },
+                      ),
+                    _choice('vfo', 'Receive VFO', 'VFOA', {
+                      for (final vfo in ['VFOA', 'VFOB', 'RX', 'Main', 'Sub'])
+                        vfo: vfo,
+                    }),
+                    if (remote || _preferences['catMode'] == 'split')
+                      _number(
+                        _preferences,
+                        'splitTxSeconds',
+                        'Split CAT TX update interval',
+                        15,
+                        5,
+                        120,
+                        unit: 'seconds',
+                        whole: true,
+                      ),
+                    _number(
+                      _preferences,
+                      'minimumElevation',
+                      'Minimum elevation',
+                      5,
+                      0,
+                      89.9,
+                      unit: '°',
+                    ),
+                    _choice('orbitSource', 'Orbit source', 'amsat', const {
+                      'amsat': 'AMSAT',
+                      'celestrak': 'CelesTrak',
+                    }),
+                    _choice('plot', 'Default plot', 'sky', const {
+                      'sky': 'Sky plot',
+                      'world': 'World map',
+                    }),
+                  ]),
+                  if (!remote) ...[
+                    _panel(1, [
+                      SegmentedButton<bool>(
+                        segments: const [
+                          ButtonSegment(
+                            value: false,
+                            label: Text('Coordinates'),
+                          ),
+                          ButtonSegment(
+                            value: true,
+                            label: Text('Maidenhead grid'),
+                          ),
+                        ],
+                        selected: {_gridEntry},
+                        onSelectionChanged: (selected) =>
+                            setState(() => _gridEntry = selected.single),
+                      ),
+                      if (_gridEntry) ...[
+                        _text(
+                          _observer,
+                          'grid',
+                          'Grid locator',
+                          '',
+                          helper: 'Uses the center of the entered grid',
+                          validate: (value) =>
+                              RegExp(
+                                r'^[A-R]{2}\d{2}(?:[A-X]{2}(?:\d{2})?)?$',
+                                caseSensitive: false,
+                              ).hasMatch(value)
+                              ? null
+                              : 'Enter a 4-, 6-, or 8-character locator',
+                        ),
+                      ] else ...[
+                        const Text(
+                          'Use decimal degrees. South and west are negative.',
+                        ),
+                        _number(
+                          _observer,
+                          'latitudeDeg',
+                          'Latitude',
+                          null,
+                          -90,
+                          90,
+                          unit: '°',
+                        ),
+                        _number(
+                          _observer,
+                          'longitudeDeg',
+                          'Longitude',
+                          null,
+                          -180,
+                          180,
+                          unit: '°',
+                        ),
+                      ],
+                      _number(
+                        _observer,
+                        'heightM',
+                        'Height above sea level',
+                        null,
+                        -500,
+                        9000,
+                        unit: 'm',
+                      ),
+                    ]),
+                    _panel(2, [
+                      ..._daemon(radio: true),
+                      const Divider(),
+                      ..._daemon(radio: false),
+                    ]),
+                    _panel(3, [
+                      _number(
+                        _rotator,
+                        'minAzimuthDeg',
+                        'Minimum azimuth',
+                        0,
+                        -720,
+                        720,
+                        unit: '°',
+                      ),
+                      _number(
+                        _rotator,
+                        'maxAzimuthDeg',
+                        'Maximum azimuth',
+                        360,
+                        -720,
+                        720,
+                        unit: '°',
+                      ),
+                      _number(
+                        _rotator,
+                        'minElevationDeg',
+                        'Minimum rotator elevation',
+                        0,
+                        -90,
+                        180,
+                        unit: '°',
+                      ),
+                      _number(
+                        _rotator,
+                        'maxElevationDeg',
+                        'Maximum rotator elevation',
+                        90,
+                        -90,
+                        180,
+                        unit: '°',
+                      ),
+                      _number(
+                        _rotator,
+                        'minMoveDeg',
+                        'Minimum movement',
+                        .5,
+                        0,
+                        10,
+                        unit: '°',
+                      ),
+                      if (_wrap.isNotEmpty) ...[
+                        const Text('Cable wrap'),
+                        _number(
+                          _wrap,
+                          'neutralAzimuthDeg',
+                          'Untwisted azimuth',
+                          0,
+                          0,
+                          359.999,
+                          unit: '°',
+                        ),
+                        _number(
+                          _wrap,
+                          'counterclockwiseDeg',
+                          'Measured counterclockwise travel',
+                          null,
+                          5,
+                          720,
+                          unit: '°',
+                          optional: true,
+                        ),
+                        _number(
+                          _wrap,
+                          'clockwiseDeg',
+                          'Measured clockwise travel',
+                          null,
+                          5,
+                          720,
+                          unit: '°',
+                          optional: true,
+                        ),
+                      ],
+                    ]),
+                  ],
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(onPressed: _apply, child: const Text('Apply')),
+      ],
+    );
+  }
+}

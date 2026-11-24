@@ -1,0 +1,17 @@
+{
+  "satellite": "ISS historical demo",
+  "observer": {
+    "latitudeDeg": 39.7392,
+    "longitudeDeg": -104.9903,
+    "heightM": 1609
+  },
+  "downlinkHz": 437800000,
+  "downlinkMode": "FM",
+  "uplinkHz": 145990000,
+  "uplinkMode": "FM",
+  "fromUtc": "2019-06-05T19:00:00Z",
+  "tle": [
+    "1 25544U 98067A   19156.50900463  .00003075  00000-0  59442-4 0  9992",
+    "2 25544  51.6433  59.2583 0008217  16.4489 347.6017 15.51174618173442"
+  ]
+}
