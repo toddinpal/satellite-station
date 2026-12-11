@@ -1,16 +1,23 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, rename, rm, writeFile } from "node:fs/promises";
 import { acquisitionTime, findPass, lookAt, passPeak } from "./tracking.js";
 import { parseNoradId, parseOmm, parseTle, readJson, type LiveProfile, type TargetProfile } from "./profile.js";
 import { radiansToDegrees, type SatRec } from "satellite.js";
 
 const REFRESH_MS = 2 * 60 * 60 * 1000;
+export const ORBIT_RETRY_REFRESH_MS = 5 * 60 * 1000;
 const MAX_EPOCH_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const CELESTRAK_ENDPOINT = "https://celestrak.org/NORAD/elements/gp.php";
 const AMSAT_CATALOG = "https://www.amsat.org/tle/current/nasabare.txt";
 const NOAA_NORAD_IDS = [25338, 28654, 33591, 43013, 54234];
 
+export function isNoaaSatellite(satellite: { noradId: number; name: string }) {
+  return NOAA_NORAD_IDS.includes(satellite.noradId) || /^NOAA\b/i.test(satellite.name);
+}
+
 export type OrbitProvider = "amsat" | "celestrak";
+export interface CustomOrbitSource { id: string; name: string; url: string }
+export const orbitProviderLabels = { amsat: "AMSAT", celestrak: "CelesTrak" } as const;
 type Catalog = "amateur" | "noaa";
 type CatalogTarget = TargetProfile & { noradId: number };
 
@@ -22,11 +29,18 @@ interface OrbitRecord {
 }
 
 export interface LiveElements extends OrbitRecord {
+  source: string;
   refreshAtMs: number;
 }
 
 interface OrbitalData {
   records: unknown[];
+  refreshAtMs: number;
+  downloadedAtMs?: number;
+}
+
+export interface CatalogTiming {
+  downloadedAtMs: number;
   refreshAtMs: number;
 }
 
@@ -54,19 +68,72 @@ function catalogEntry(records: unknown[], noradId: number): unknown {
   return records.find((record) => isRecord(record) && record.NORAD_CAT_ID === noradId);
 }
 
-function parseAmsatCatalog(body: string): unknown[] {
+function newestCatalog(records: Iterable<unknown>, nowMs: number) {
+  const chosen = new Map<number, { epochMs: number; record: unknown }>();
+  for (const record of records) {
+    try {
+      const { noradId, epochMs } = decode(record, nowMs);
+      if (epochMs > (chosen.get(noradId)?.epochMs ?? -Infinity)) chosen.set(noradId, { epochMs, record });
+    } catch {
+      // Invalid or expired data cannot replace a valid record.
+    }
+  }
+  return [...chosen.values()].map(({ record }) => record);
+}
+
+function parseTleCatalog(body: string): unknown[] {
   const lines = body.split(/\r?\n/).map((line) => line.trimEnd()).filter(Boolean);
   const records = [];
-  for (let index = 1; index + 1 < lines.length; index += 1) {
+  for (let index = 0; index + 1 < lines.length; index += 1) {
     if (lines[index].startsWith("1 ") && lines[index + 1].startsWith("2 ")) {
+      const id = lines[index].slice(2, 7).trim();
+      const prefix = /^[A-HJ-NP-Z]\d{4}$/.test(id) ? "ABCDEFGHJKLMNPQRSTUVWXYZ".indexOf(id[0]) + 10 : 0;
+      const noradId = prefix ? prefix * 10_000 + Number(id.slice(1)) : Number(id);
+      if (!Number.isInteger(noradId) || noradId <= 0) continue;
+      const name = lines[index - 1];
       records.push({
-        NORAD_CAT_ID: Number(lines[index].slice(2, 7)),
-        OBJECT_NAME: lines[index - 1].replace(/^0 /, ""),
+        NORAD_CAT_ID: noradId,
+        OBJECT_NAME: name && !/^[12] /.test(name) ? name.replace(/^0 /, "") : "NORAD " + noradId,
         tle: [lines[index], lines[index + 1]],
       });
+      index += 1;
     }
   }
   return records;
+}
+
+async function readCustomCatalog(response: Response) {
+  if (!response.body) return [];
+  const maxBytes = 16 * 1024 * 1024;
+  const reader = response.body.getReader();
+  const parts: Uint8Array[] = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.byteLength;
+    if (size > maxBytes) {
+      await reader.cancel();
+      throw new Error("The orbital catalog exceeds 16 MiB.");
+    }
+    parts.push(value);
+  }
+  const body = Buffer.concat(parts, size).toString("utf8").trim();
+  if (!/^[{\[]/.test(body)) return parseTleCatalog(body);
+  const data: unknown = JSON.parse(body);
+  return (Array.isArray(data) ? data : [data]).flatMap((entry) => {
+    if (!isRecord(entry)) return [];
+    const id = typeof entry.NORAD_CAT_ID === "string" && /^\d+$/.test(entry.NORAD_CAT_ID)
+      ? Number(entry.NORAD_CAT_ID) : entry.NORAD_CAT_ID;
+    if (typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0) return [];
+    const record = { ...entry, NORAD_CAT_ID: id, OBJECT_NAME: entry.OBJECT_NAME || "NORAD " + id };
+    for (const key of ["MEAN_MOTION", "ECCENTRICITY", "INCLINATION", "RA_OF_ASC_NODE",
+      "ARG_OF_PERICENTER", "MEAN_ANOMALY", "BSTAR", "MEAN_MOTION_DOT", "MEAN_MOTION_DDOT"]) {
+      const value = entry[key];
+      if (typeof value === "string" && value.trim()) Object.assign(record, { [key]: Number(value) });
+    }
+    return [record];
+  });
 }
 
 export function visibleSatellites(profile: LiveProfile, records: unknown[], nowMs: number, minimumElevation: number) {
@@ -156,15 +223,39 @@ export class OrbitSource {
   constructor(
     private readonly cacheDirectory: URL,
     private readonly localFile?: string,
-    private readonly provider: OrbitProvider = "amsat",
+    private readonly provider: OrbitProvider | CustomOrbitSource = "amsat",
     private readonly fetchElements: typeof fetch = fetch,
     private readonly catalogGroup: Catalog = "amateur",
+    private readonly onCatalogDownload?: (timing: CatalogTiming) => void,
   ) {}
+
+  private get catalogKey() {
+    if (typeof this.provider !== "string") {
+      return "custom-" + createHash("sha256").update(this.provider.url).digest("hex");
+    }
+    return this.catalogGroup === "noaa" ? "noaa" : this.provider === "amsat" ? "amsat" : "amateur";
+  }
+
+  get catalogProvider() {
+    return this.catalogGroup === "noaa" ? "SatNOGS"
+      : typeof this.provider === "string" ? orbitProviderLabels[this.provider] : this.provider.name;
+  }
+
+  async catalogTiming(): Promise<CatalogTiming | undefined> {
+    if (this.localFile) return undefined;
+    const cached = await this.readCache(this.catalogKey, true);
+    if (cached?.downloadedAtMs === undefined) return undefined;
+    return { downloadedAtMs: cached.downloadedAtMs, refreshAtMs: cached.refreshAtMs };
+  }
+
+  async refreshCatalog(signal: AbortSignal, automatic = false) {
+    if (this.localFile) throw new Error("The orbital catalog is a local file.");
+    await this.load(this.catalogKey, signal, automatic ? "automatic" : "manual");
+  }
 
   async catalog(signal: AbortSignal): Promise<unknown[]> {
     if (this.localFile) return (await this.readLocal(this.localFile)).records;
-    const key = this.catalogGroup === "noaa" ? "noaa" : this.provider === "amsat" ? "amsat" : "amateur";
-    return (await this.load(key, signal)).records;
+    return (await this.load(this.catalogKey, signal)).records;
   }
 
   async satellite(noradId: number, signal: AbortSignal): Promise<LiveElements> {
@@ -173,8 +264,8 @@ export class OrbitSource {
       data = await this.readLocal(this.localFile);
     } else if (this.catalogGroup === "noaa") {
       data = await this.load("noaa", signal);
-    } else if (this.provider === "amsat") {
-      data = await this.load("amsat", signal);
+    } else if (this.provider !== "celestrak") {
+      data = await this.load(this.catalogKey, signal);
     } else {
       const group = await this.readCache("amateur");
       data = group && catalogEntry(group.records, noradId) ? group : await this.load(noradId, signal);
@@ -184,7 +275,7 @@ export class OrbitSource {
       const hint = !this.localFile && this.provider === "amsat" ? " Try --source celestrak for a wider catalog." : "";
       throw new Error(`No orbital record for NORAD ${noradId} was returned.${hint}`);
     }
-    return { ...decode(match, Date.now()), refreshAtMs: data.refreshAtMs };
+    return { ...decode(match, Date.now()), source: this.catalogProvider, refreshAtMs: data.refreshAtMs };
   }
 
   private async readLocal(path: string): Promise<OrbitalData> {
@@ -194,49 +285,76 @@ export class OrbitSource {
     return { records, refreshAtMs: Date.now() + REFRESH_MS };
   }
 
-  private async readCache(key: string | number): Promise<OrbitalData | undefined> {
+  private async readCache(key: string | number, allowExpired = false): Promise<OrbitalData | undefined> {
     try {
       const data = await readJson(new URL(`${key}.json`, this.cacheDirectory));
-      if (!isRecord(data) || typeof data.downloadedAtMs !== "number" || !Array.isArray(data.records) ||
+      if (!isRecord(data) || typeof data.downloadedAtMs !== "number" || !Number.isFinite(data.downloadedAtMs) ||
+          data.downloadedAtMs < 0 || !Array.isArray(data.records) ||
           data.records.length === 0 || data.downloadedAtMs > Date.now() ||
-          Date.now() >= data.downloadedAtMs + REFRESH_MS) return;
-      return { records: data.records, refreshAtMs: data.downloadedAtMs + REFRESH_MS };
+          (!allowExpired && Date.now() >= data.downloadedAtMs + REFRESH_MS)) return;
+      return { records: data.records, refreshAtMs: data.downloadedAtMs + REFRESH_MS, downloadedAtMs: data.downloadedAtMs };
     } catch (error) {
       if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
   }
 
-  private async load(key: "amsat" | Catalog | number, signal: AbortSignal): Promise<OrbitalData> {
-    const cached = await this.readCache(key);
-    if (cached) return cached;
+  private async load(key: string | number, signal: AbortSignal,
+    refresh?: "automatic" | "manual"): Promise<OrbitalData> {
+    signal.throwIfAborted();
+    const cached = await this.readCache(key, true);
+    if (refresh !== "manual" && cached && Date.now() < cached.refreshAtMs) return cached;
     const amsat = key === "amsat";
-    const providerName = key === "noaa" ? "SatNOGS" : amsat ? "AMSAT" : "CelesTrak";
-    const url = new URL(amsat ? AMSAT_CATALOG : CELESTRAK_ENDPOINT);
-    if (!amsat) {
+    const custom = typeof this.provider !== "string" ? this.provider : undefined;
+    const providerName = this.catalogProvider;
+    const url = new URL(custom?.url ?? (amsat ? AMSAT_CATALOG : CELESTRAK_ENDPOINT));
+    if (!amsat && !custom) {
       url.searchParams.set(typeof key === "number" ? "CATNR" : "GROUP", String(key));
       url.searchParams.set("FORMAT", "JSON");
     }
     const requestSignal = AbortSignal.any([signal, AbortSignal.timeout(12_000)]);
     let records: unknown;
+    let failure: Error | undefined;
     try {
       if (key === "noaa") {
         records = await this.noaaCatalog(requestSignal);
       } else {
         const response = await this.fetchElements(url, { signal: requestSignal, redirect: "error" });
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        records = amsat ? parseAmsatCatalog(await response.text()) : await response.json();
+        records = custom ? newestCatalog(await readCustomCatalog(response), Date.now())
+          : amsat ? parseTleCatalog(await response.text()) : await response.json();
       }
     } catch (error) {
       signal.throwIfAborted();
       const detail = error instanceof Error ? error.message : String(error);
-      throw new Error(`${providerName} request failed (${detail}). Try the other --source or provide --omm-file.`,
+      const hint = custom ? "" : " Try the other --source or provide --omm-file.";
+      failure = new Error(`${providerName} request failed (${detail}).${hint}`,
         { cause: error });
     }
     if (!Array.isArray(records) || records.length === 0) {
-      throw new Error(`${providerName} returned no orbital records for ${key}.`);
+      signal.throwIfAborted();
+      const nowMs = Date.now();
+      const usable = cached?.records.filter((record) => {
+        try {
+          decode(record, nowMs);
+          return true;
+        } catch {
+          return false;
+        }
+      });
+      if (!refresh && usable?.length) return { records: usable, refreshAtMs: nowMs + ORBIT_RETRY_REFRESH_MS };
+      throw failure ?? new Error(`${providerName} returned no orbital records for ${key}.`);
     }
     const downloadedAtMs = Date.now();
+    if (refresh && !records.some((record) => {
+      try {
+        decode(record, downloadedAtMs);
+        return true;
+      } catch {
+        return false;
+      }
+    })) throw new Error(`${providerName} returned no current orbital elements.`);
+    signal.throwIfAborted();
     const temporary = new URL(`${key}-${randomUUID()}.tmp`, this.cacheDirectory);
     await mkdir(this.cacheDirectory, { recursive: true });
     try {
@@ -245,7 +363,9 @@ export class OrbitSource {
     } finally {
       await rm(temporary, { force: true });
     }
-    return { records, refreshAtMs: downloadedAtMs + REFRESH_MS };
+    const timing = { downloadedAtMs, refreshAtMs: downloadedAtMs + REFRESH_MS };
+    if (key === this.catalogKey) this.onCatalogDownload?.(timing);
+    return { records, ...timing };
   }
 
   private async noaaCatalog(signal: AbortSignal) {
@@ -263,5 +383,55 @@ export class OrbitSource {
     }));
     signal.throwIfAborted();
     return results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+  }
+}
+
+export class MergedOrbitSource {
+  constructor(private readonly sources: OrbitSource[], private readonly onDownload: (timing?: CatalogTiming) => void) {}
+
+  get catalogProvider() {
+    return this.sources.map((source) => source.catalogProvider).join(" + ");
+  }
+
+  async catalogTiming(): Promise<CatalogTiming | undefined> {
+    const states = await Promise.all(this.sources.map((source) => source.catalogTiming()));
+    const available = states.filter((state) => state !== undefined);
+    if (!available.length) return undefined;
+    return {
+      downloadedAtMs: Math.max(...available.map((state) => state.downloadedAtMs)),
+      refreshAtMs: Math.min(...states.map((state) => state?.refreshAtMs ?? Date.now() + ORBIT_RETRY_REFRESH_MS)),
+    };
+  }
+
+  async refreshCatalog(signal: AbortSignal, automatic = false) {
+    const results = await Promise.allSettled(this.sources.map((source) => source.refreshCatalog(signal, automatic)));
+    signal.throwIfAborted();
+    this.onDownload(await this.catalogTiming());
+    const errors = results.flatMap((result) => result.status === "rejected" ? [String(result.reason)] : []);
+    if (errors.length) throw new Error(errors.join("\n"));
+  }
+
+  async catalog(signal: AbortSignal) {
+    const results = await Promise.allSettled(this.sources.map((source) => source.catalog(signal)));
+    signal.throwIfAborted();
+    this.onDownload(await this.catalogTiming());
+    const records = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+    const selected = newestCatalog(records, Date.now());
+    if (!selected.length) throw new Error("No enabled Keplerian source returned usable orbital elements.");
+    return selected;
+  }
+
+  async satellite(noradId: number, signal: AbortSignal): Promise<LiveElements> {
+    const results = await Promise.allSettled(this.sources.map((source) => source.satellite(noradId, signal)));
+    signal.throwIfAborted();
+    this.onDownload(await this.catalogTiming());
+    const candidates = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    const latest = candidates.sort((a, b) => b.epochMs - a.epochMs)[0];
+    if (!latest) throw new Error("No enabled Keplerian source has current elements for NORAD " + noradId + ".");
+    return {
+      ...latest,
+      refreshAtMs: Math.min(...results.map((result) => result.status === "fulfilled"
+        ? result.value.refreshAtMs : Date.now() + ORBIT_RETRY_REFRESH_MS)),
+    };
   }
 }

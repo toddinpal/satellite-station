@@ -3,6 +3,7 @@ package net.satellitestation.satellite_station
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -15,8 +16,34 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/pairing")
+            .setMethodCallHandler { call, result ->
+                try {
+                    val store = PairingStore(this)
+                    when (call.method) {
+                        "read" -> result.success(store.read())
+                        "save" -> {
+                            store.save(call.arguments as String)
+                            result.success(null)
+                        }
+                        "clear" -> {
+                            store.clear()
+                            result.success(null)
+                        }
+                        else -> result.notImplemented()
+                    }
+                } catch (_: Exception) {
+                    result.error("pairing_store", "Saved pairing is unavailable.", null)
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/receive_audio")
             .setMethodCallHandler { call, result ->
+                if (call.method == "keepScreenOn") {
+                    val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+                    if (call.arguments == true) window.addFlags(flag) else window.clearFlags(flag)
+                    result.success(null)
+                    return@setMethodCallHandler
+                }
                 playback.execute {
                     try {
                         when (call.method) {
@@ -80,6 +107,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/pairing")
+            .setMethodCallHandler(null)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/receive_audio")
             .setMethodCallHandler(null)
         playback.execute { stopAudio() }

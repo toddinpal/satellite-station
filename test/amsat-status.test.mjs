@@ -85,13 +85,19 @@ test("AMSAT monitor preserves the latest reports and refresh schedule across res
   assert.equal(request.mock.callCount(), 3);
 });
 
-test("AMSAT comments keep the satellite aliases and read the comment column as plain text", () => {
+test("AMSAT comments keep the aliases, plain text, and the satellite's official page", () => {
   const comment = "Transponder activated by schedule and remains active until voltage drops below safe threshold. Currently in full sunlight. CW Beacon 435.795 MHz.";
   const contents = `<table><tr><th>Satellite</th><th>Frequencies</th><th>Comment</th></tr>
-    <tr><td><strong><a href="https://example.org">FO-29 (JAS-2)</a></strong><br>V/u Inverting Analog</td>
+    <tr><td><strong><a href="/two-way-satellites/fo-29-jas-2/">FO-29 (JAS-2)</a></strong><br>V/u Inverting Analog</td>
     <td>Frequency data</td><td>${comment.replace("safe threshold", "safe&nbsp;threshold")}</td></tr>
+    <tr><td><a href="https://example.org">CatSat</a></td><td>Frequency data</td><td>Check the schedule.</td></tr>
+    <tr><td><a href="https://www.amsat.org/two-way-satellites/rs-44/">RS-44</a></td><td>Frequency data</td><td>&nbsp;</td></tr>
     <tr><td>Blank</td><td>Frequency data</td><td>&nbsp;</td></tr></table>`;
   assert.deepEqual(parseAmsatComments(contents, "linear"), [
-    { names: ["FO-29", "JAS-2"], text: comment, category: "linear" },
+    { names: ["FO-29", "JAS-2"], text: comment, category: "linear",
+      url: "https://www.amsat.org/two-way-satellites/fo-29-jas-2/" },
+    { names: ["CatSat"], text: "Check the schedule.", category: "linear",
+      url: "https://www.amsat.org/live-linear-satellites/#:~:text=CatSat" },
+    { names: ["RS-44"], text: "", category: "linear", url: "https://www.amsat.org/two-way-satellites/rs-44/" },
   ]);
 });

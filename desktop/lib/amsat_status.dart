@@ -152,6 +152,23 @@ class AmsatStatusFeed {
   }
 }
 
+typedef AmsatCatalogComment = ({String text, Uri? url});
+
+Uri? _amsatPage(Object? value) {
+  final uri = value is String ? Uri.tryParse(value) : null;
+  return uri != null &&
+          uri.scheme == 'https' &&
+          uri.userInfo.isEmpty &&
+          !uri.hasPort &&
+          const {
+            'amsat.org',
+            'www.amsat.org',
+            'status.amsat.org',
+          }.contains(uri.host)
+      ? uri
+      : null;
+}
+
 class AmsatCatalogComments {
   const AmsatCatalogComments([this.entries = const []]);
 
@@ -164,14 +181,17 @@ class AmsatCatalogComments {
       })
         (
           names: names.whereType<String>().map(_normalize).toList(),
-          text: text,
+          comment: (text: text, url: _amsatPage(row['url'])),
           category: category,
         ),
   ]);
 
-  final List<({List<String> names, String text, String category})> entries;
+  final List<
+    ({List<String> names, AmsatCatalogComment comment, String category})
+  >
+  entries;
 
-  String? forName(String? name, {String? fallback}) {
+  AmsatCatalogComment? forName(String? name, {String? fallback}) {
     if (name == null) return null;
     final primary = _normalize(name);
     final names = [
@@ -188,7 +208,7 @@ class AmsatCatalogComments {
       _ => null,
     };
     var best = 0;
-    String? text;
+    AmsatCatalogComment? match;
     for (final entry in entries) {
       for (final alias in entry.names.where((alias) => alias.isNotEmpty)) {
         final base = alias.replaceFirst(RegExp(r' MODE [AB]$'), '');
@@ -202,12 +222,12 @@ class AmsatCatalogComments {
           final ranked = score + (entry.category == service ? 100 : 0);
           if (ranked > best) {
             best = ranked;
-            text = entry.text;
+            match = entry.comment;
           }
         }
       }
     }
-    return text;
+    return match;
   }
 }
 

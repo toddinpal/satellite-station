@@ -1,10 +1,15 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:material_ui/material_ui.dart';
 
-enum MapLayer { footprint, grid, sun, moon, daylight }
+import 'map_view.dart';
+
+enum MapLayer { footprint, grid, sun, moon, daylight, cityLights }
 
 typedef WorldPoint = ({double lat, double lon});
+
+const mercatorLimit = 85.0511287798066;
 
 WorldPoint? worldPoint(Object? value) => switch (value) {
   [final num lat, final num lon] => (lat: lat.toDouble(), lon: lon.toDouble()),
@@ -13,8 +18,20 @@ WorldPoint? worldPoint(Object? value) => switch (value) {
 
 Offset projectWorld(WorldPoint point, Size size) => Offset(
   (point.lon + 180) / 360 * size.width,
-  (90 - point.lat) / 180 * size.height,
+  _worldY(point.lat) * size.height,
 );
+
+double _worldY(double latitude) {
+  final sine = math.sin(
+    _radians(latitude.clamp(-mercatorLimit, mercatorLimit)),
+  );
+  return 0.5 - math.log((1 + sine) / (1 - sine)) / (4 * math.pi);
+}
+
+double _latitudeAtY(double fraction) {
+  final exponent = math.pi * (1 - 2 * fraction.clamp(0.0, 1.0));
+  return math.atan((math.exp(exponent) - math.exp(-exponent)) / 2);
+}
 
 class WorldMapLayers extends CustomPainter {
   const WorldMapLayers({
@@ -23,8 +40,11 @@ class WorldMapLayers extends CustomPainter {
     required this.heightKm,
     required this.sun,
     required this.track,
-    required this.zoom,
+    required this.worldWidth,
     required this.visible,
+    required this.view,
+    this.terrain = false,
+    this.cityLights,
   });
 
   final Set<MapLayer> layers;
@@ -32,22 +52,35 @@ class WorldMapLayers extends CustomPainter {
   final num? heightKm;
   final WorldPoint? sun;
   final List<dynamic> track;
-  final double zoom;
+  final double worldWidth;
   final Rect visible;
+  final MapView view;
+  final bool terrain;
+  final ui.Image? cityLights;
 
   @override
-  void paint(Canvas canvas, Size size) {
+  void paint(Canvas canvas, Size viewportSize) {
     canvas.save();
-    canvas.clipRect(Offset.zero & size);
-    if (sun case final WorldPoint day when layers.contains(MapLayer.daylight)) {
+    canvas.clipRect(Offset.zero & viewportSize);
+    canvas.translate(-visible.left, -visible.top);
+    final size = Size.square(worldWidth);
+    final shadeNight = layers.contains(MapLayer.daylight);
+    final lights =
+        layers.contains(MapLayer.cityLights) && view.cityLightIntensity > 0
+        ? cityLights
+        : null;
+    if (sun case final WorldPoint day when shadeNight || lights != null) {
       final night = (lat: -day.lat, lon: _longitude(day.lon + 180));
       _drawCap(
         canvas,
         size,
         night,
         math.pi / 2,
-        const Color(0x8F101729),
-        const Color(0xAAFFDA8E),
+        shadeNight
+            ? const Color(0xFF101729).withValues(alpha: view.nightOpacity)
+            : null,
+        shadeNight && !terrain ? const Color(0xAAFFDA8E) : null,
+        illumination: lights,
       );
     }
     if (layers.contains(MapLayer.grid)) _drawGrid(canvas, size);
@@ -66,7 +99,7 @@ class WorldMapLayers extends CustomPainter {
         const Color(0xFF67EFDF),
       );
     }
-    _drawGroundTrack(canvas, size);
+    if (view.details.contains(MapDetail.track)) _drawGroundTrack(canvas, size);
     canvas.restore();
   }
 
@@ -75,9 +108,10 @@ class WorldMapLayers extends CustomPainter {
     Size size,
     WorldPoint center,
     double radius,
-    Color fill,
-    Color outline,
-  ) {
+    Color? fill,
+    Color? outline, {
+    ui.Image? illumination,
+  }) {
     final centerLat = _radians(center.lat);
     final centerLon = _radians(center.lon);
     final cosLat = math.cos(centerLat);
@@ -85,11 +119,11 @@ class WorldMapLayers extends CustomPainter {
     final cosRadius = math.cos(radius);
     final sinRadius = math.sin(radius);
     final path = Path();
-    final step = 1 / zoom;
+    const step = 1.0;
     final top = math.max(0, visible.top).toDouble();
     final bottom = math.min(size.height, visible.bottom);
     for (var y = top; y < bottom; y += step) {
-      final latitude = math.pi * (0.5 - (y + step * 0.5) / size.height);
+      final latitude = _latitudeAtY((y + step * 0.5) / size.height);
       final projection = math.cos(latitude) * cosLat;
       final bound = cosRadius - math.sin(latitude) * sinLat;
       if (bound >= projection) continue;
@@ -108,11 +142,30 @@ class WorldMapLayers extends CustomPainter {
       if (rect.right > size.width)
         path.addRect(rect.shift(Offset(-size.width, 0)));
     }
-    canvas.drawPath(path, Paint()..color = fill);
+    if (fill != null) canvas.drawPath(path, Paint()..color = fill);
+    if (illumination != null) {
+      canvas.save();
+      canvas.clipPath(path);
+      canvas.drawImageRect(
+        illumination,
+        Rect.fromLTWH(
+          0,
+          0,
+          illumination.width.toDouble(),
+          illumination.height.toDouble(),
+        ),
+        Offset.zero & size,
+        Paint()
+          ..color = Colors.white.withValues(alpha: view.cityLightIntensity)
+          ..filterQuality = FilterQuality.medium,
+      );
+      canvas.restore();
+    }
 
+    if (outline == null) return;
     final border = Paint()
       ..color = outline
-      ..strokeWidth = 1.2 / zoom
+      ..strokeWidth = 1.2
       ..strokeCap = StrokeCap.round;
     Offset? previous;
     for (var angle = 0; angle <= 360; angle += 2) {
@@ -148,19 +201,19 @@ class WorldMapLayers extends CustomPainter {
   void _drawGroundTrack(Canvas canvas, Size size) {
     final edge = Paint()
       ..color = const Color(0xFF172536)
-      ..strokeWidth = 4 / zoom
+      ..strokeWidth = 4
       ..strokeCap = StrokeCap.round;
     final line = Paint()
       ..color = const Color(0xFFFFB452)
-      ..strokeWidth = 2 / zoom
+      ..strokeWidth = 2
       ..strokeCap = StrokeCap.round;
-    var remaining = 23 / zoom;
+    var remaining = 23.0;
     Offset? previous;
     for (final point in track) {
       final coordinate = worldPoint(point);
       if (coordinate == null) {
         previous = null;
-        remaining = 23 / zoom;
+        remaining = 23.0;
         continue;
       }
       final pixel = projectWorld(coordinate, size);
@@ -172,12 +225,13 @@ class WorldMapLayers extends CustomPainter {
       }
       previous = pixel;
     }
+    if (!view.details.contains(MapDetail.arrows)) return;
     previous = null;
     for (final point in track) {
       final coordinate = worldPoint(point);
       if (coordinate == null) {
         previous = null;
-        remaining = 23 / zoom;
+        remaining = 23.0;
         continue;
       }
       final pixel = projectWorld(coordinate, size);
@@ -190,7 +244,7 @@ class WorldMapLayers extends CustomPainter {
         while (length >= remaining && length > 0) {
           final tip = start + delta * (remaining / length);
           final center = Offset(tip.dx % size.width, tip.dy);
-          final forward = delta / length * (5 / zoom);
+          final forward = delta / length * 5;
           final wing = Offset(-forward.dy, forward.dx) * 0.65;
           for (final shift in [-size.width, 0.0, size.width]) {
             final mark = center + Offset(shift, 0);
@@ -203,7 +257,7 @@ class WorldMapLayers extends CustomPainter {
             canvas.drawPath(arrow, edge);
             canvas.drawPath(arrow, line);
           }
-          remaining += 42 / zoom;
+          remaining += 42;
         }
         remaining -= length;
       }
@@ -213,34 +267,42 @@ class WorldMapLayers extends CustomPainter {
 
   void _drawGrid(Canvas canvas, Size size) {
     const alphabet = 'ABCDEFGHIJKLMNOPQR';
-    final field = zoom < 5;
+    final field = size.width < 180 * 23;
     final divisions = field ? 18 : 180;
-    final cell = Size(size.width / divisions, size.height / divisions);
-    final startX = (visible.left / cell.width).floor().clamp(0, divisions);
-    final endX = (visible.right / cell.width).ceil().clamp(0, divisions);
-    final startY = (visible.top / cell.height).floor().clamp(0, divisions);
-    final endY = (visible.bottom / cell.height).ceil().clamp(0, divisions);
+    final cellWidth = size.width / divisions;
+    final startX = (visible.left / cellWidth).floor().clamp(0, divisions);
+    final endX = (visible.right / cellWidth).ceil().clamp(0, divisions);
+    double gridRow(double y) =>
+        (90 - _degrees(_latitudeAtY(y / size.height))) * divisions / 180;
+    double rowY(int row) => _worldY(90 - row * 180 / divisions) * size.height;
+    final startY = gridRow(visible.top).floor().clamp(0, divisions);
+    final endY = gridRow(visible.bottom).ceil().clamp(0, divisions);
     final grid = Paint()
-      ..color = const Color(0x807FC4FF)
-      ..strokeWidth = 0.7 / zoom;
+      ..color = terrain ? const Color(0xB8323439) : const Color(0x807FC4FF)
+      ..strokeWidth = terrain && field ? 1.1 : 0.7;
     for (var x = startX; x <= endX; x++) {
       canvas.drawLine(
-        Offset(x * cell.width, visible.top),
-        Offset(x * cell.width, visible.bottom),
+        Offset(x * cellWidth, visible.top),
+        Offset(x * cellWidth, visible.bottom),
         grid,
       );
     }
     for (var y = startY; y <= endY; y++) {
       canvas.drawLine(
-        Offset(visible.left, y * cell.height),
-        Offset(visible.right, y * cell.height),
+        Offset(visible.left, rowY(y)),
+        Offset(visible.right, rowY(y)),
         grid,
       );
     }
-    if (cell.height * zoom < 10 || cell.width * zoom < (field ? 16 : 23))
-      return;
+    if (cellWidth < (field ? 16 : 23)) return;
     final label = TextPainter(textDirection: TextDirection.ltr);
+    final labelSize = terrain && field
+        ? (cellWidth * 0.16).clamp(9.0, 15.0).toDouble()
+        : 8.0;
     for (var row = startY; row < endY; row++) {
+      final top = rowY(row);
+      final rowHeight = rowY(row + 1) - top;
+      if (rowHeight < labelSize + 2) continue;
       final latitude = divisions - 1 - row;
       for (var col = startX; col < endX; col++) {
         final value = field
@@ -249,16 +311,23 @@ class WorldMapLayers extends CustomPainter {
         label.text = TextSpan(
           text: value,
           style: TextStyle(
-            color: const Color(0xFFEAF4FF),
-            fontSize: 8 / zoom,
-            fontWeight: FontWeight.w600,
-            shadows: const [Shadow(color: Colors.black, blurRadius: 3)],
+            color: terrain ? const Color(0xFF171D29) : const Color(0xFFEAF4FF),
+            fontSize: labelSize,
+            fontWeight: terrain ? FontWeight.w800 : FontWeight.w600,
+            shadows: terrain
+                ? const [Shadow(color: Color(0xCBECF4FF), blurRadius: 2)]
+                : const [Shadow(color: Colors.black, blurRadius: 3)],
           ),
         );
         label.layout();
         label.paint(
           canvas,
-          Offset(col * cell.width + 2 / zoom, row * cell.height + 1 / zoom),
+          terrain
+              ? Offset(
+                  col * cellWidth + (cellWidth - label.width) / 2,
+                  top + (rowHeight - label.height) / 2,
+                )
+              : Offset(col * cellWidth + 2, top + 1),
         );
       }
     }
@@ -283,12 +352,15 @@ class WorldMapLayers extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant WorldMapLayers old) =>
+      old.terrain != terrain ||
       old.layers != layers ||
       old.satellite != satellite ||
       old.heightKm != heightKm ||
       old.sun != sun ||
-      old.zoom != zoom ||
+      old.worldWidth != worldWidth ||
       old.visible != visible ||
+      old.view != view ||
+      old.cityLights != cityLights ||
       old.track != track;
 }
 

@@ -2,6 +2,9 @@ import 'dart:math' as math;
 
 import 'package:material_ui/material_ui.dart';
 
+import 'amsat_status.dart';
+import 'satellite_tooltip.dart';
+
 class SkyPoint {
   const SkyPoint(this.azimuth, this.elevation);
   final double azimuth;
@@ -21,7 +24,7 @@ class SkyMarker {
   final String name;
   final SkyPoint point;
   final String label;
-  final String? comment;
+  final AmsatCatalogComment? comment;
   final bool selected;
   final VoidCallback? onSelect;
 }
@@ -118,15 +121,10 @@ class _SkyMarkerButton extends StatelessWidget {
         ),
       ),
     );
-    return Tooltip(
-      message: choices
-          .map(
-            (item) => [
-              item.label,
-              if (item.comment case final comment?) comment,
-            ].join('\n'),
-          )
-          .join('\n\n'),
+    return SatelliteTooltip.group(
+      entries: [
+        for (final item in choices) (label: item.label, comment: item.comment),
+      ],
       child: Semantics(
         selected: marker.selected,
         child: Material(
@@ -146,13 +144,10 @@ class _SkyMarkerButton extends StatelessWidget {
                     for (final item in choices)
                       PopupMenuItem(
                         value: item,
-                        child: switch (item.comment) {
-                          final String comment => Tooltip(
-                            message: comment,
-                            child: Text(item.name),
-                          ),
-                          null => Text(item.name),
-                        },
+                        child: SatelliteTooltip(
+                          comment: item.comment,
+                          child: Text(item.name),
+                        ),
                       ),
                   ],
                   child: dot,

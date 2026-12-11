@@ -4,7 +4,9 @@ param(
     [string]$AudioName,
     [switch]$ListAudio,
     [switch]$ConfigureOnly,
-    [switch]$Stop
+    [switch]$Stop,
+    [switch]$InstallAutoStart,
+    [switch]$RemoveAutoStart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -18,8 +20,15 @@ if ($ListAudio) {
 $state = Join-Path $root '.mobile-gateway'
 $configFile = Join-Path $state 'gateway.json'
 $pairFile = Join-Path $state 'pairing.txt'
+$taskName = 'BirdDial Station Gateway'
+if ($RemoveAutoStart) {
+    Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+    return
+}
+$node = Join-Path $root 'runtime/node.exe'
+if (!(Test-Path -LiteralPath $node)) { $node = (Get-Command node.exe -ErrorAction Stop).Source }
 if ($Stop) {
-    node.exe (Join-Path $root 'dist/mobile-gateway.js') $configFile --stop
+    & $node (Join-Path $root 'dist/mobile-gateway.js') $configFile --stop
     exit $LASTEXITCODE
 }
 $old = if (Test-Path -LiteralPath $configFile) {
@@ -66,14 +75,54 @@ $token = if ($old.token -match '^[\w-]{43}$') { $old.token } else {
     ConvertTo-Url64 ([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
 }
 $config = @{bind=$Bind; port=$Port; token=$token; keyFile=$key; certFile=$cert}
+if ($InstallAutoStart -or $old.desktopToken) {
+    $config.desktopToken = if ($old.desktopToken -match '^[\w-]{43}$' -and $old.desktopToken -ne $token) {
+        $old.desktopToken
+    } else {
+        ConvertTo-Url64 ([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+    }
+}
 if ($capture) { $config.audio = $capture }
+
+if ($InstallAutoStart) {
+    if (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 4534 -State Listen -ErrorAction SilentlyContinue) {
+        throw 'Close Satellite Station and stop any running station gateway before installing auto-start.'
+    }
+    $engine = Join-Path $root 'dist/mobile-gateway.js'
+    if (!(Test-Path -LiteralPath $engine)) { throw 'Build the Satellite Station gateway before installing auto-start.' }
+    function Quote-ScheduledArgument([string]$value) {
+        "'" + $value.Replace("'", "''") + "'"
+    }
+    $output = Quote-ScheduledArgument (Join-Path $state 'gateway.log')
+    $errors = Quote-ScheduledArgument (Join-Path $state 'gateway-errors.log')
+    $command = "& $(Quote-ScheduledArgument $node) $(Quote-ScheduledArgument $engine) $(Quote-ScheduledArgument $configFile) >> $output 2>> $errors; exit `$LASTEXITCODE"
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($command))
+    $systemPowerShell = Join-Path $env:WINDIR 'System32/WindowsPowerShell/v1.0/powershell.exe'
+    $account = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $action = New-ScheduledTaskAction -Execute $systemPowerShell -WorkingDirectory $root `
+        -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand $encoded"
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $account
+    $principal = New-ScheduledTaskPrincipal -UserId $account -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew `
+        -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
+    Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger `
+        -Principal $principal -Settings $settings -Description 'Starts the Satellite Station gateway at Windows sign-in.' -Force | Out-Null
+}
+
 [IO.File]::WriteAllText($configFile, ($config | ConvertTo-Json -Depth 5))
 $pair = @{host=$Bind; port=$Port; token=$token; fingerprint=$fingerprint.ToLowerInvariant()} | ConvertTo-Json -Compress
 [IO.File]::WriteAllText($pairFile, "ss1.$(ConvertTo-Url64 ([Text.Encoding]::UTF8.GetBytes($pair)))")
 Write-Host "Private pairing code saved to $pairFile"
 
+if ($InstallAutoStart) {
+    Start-ScheduledTask -TaskName $taskName
+    Write-Host 'The Satellite Station gateway is configured to start at Windows sign-in.'
+    return
+}
+
 if (!$ConfigureOnly) {
     Set-Location -LiteralPath $root
-    node.exe (Join-Path $root 'dist/mobile-gateway.js') $configFile
+    & $node (Join-Path $root 'dist/mobile-gateway.js') $configFile
     exit $LASTEXITCODE
 }

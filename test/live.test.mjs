@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, sep } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { eciToGeodetic, gstime, propagate, radiansToDegrees } from "satellite.js";
 import { trackLivePass } from "../dist/live.js";
-import { OrbitSource, upcomingPasses, visibleSatellites } from "../dist/orbits.js";
+import { MergedOrbitSource, OrbitSource, upcomingPasses, visibleSatellites } from "../dist/orbits.js";
 import { parseOmm, readProfile } from "../dist/profile.js";
 import { acquisitionTime, findPass, lookAt, trackAt } from "../dist/tracking.js";
 
@@ -92,6 +92,109 @@ test("selecting a listed satellite reuses the current catalog download", async (
   assert.equal((await source.catalog(signal)).length, 1);
   assert.equal((await source.satellite(28492, signal)).noradId, 28492);
   assert.equal(downloads, 1);
+});
+
+test("mixed catalogs choose the newest usable Keps per satellite for lists and live lookup", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "birddial-orbit-sources-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const cache = pathToFileURL(directory + sep);
+  const now = Date.now();
+  const { tle } = JSON.parse(await readFile("profiles/iss-demo.json", "utf8"));
+  const jan1 = Date.UTC(new Date(now).getUTCFullYear(), 0, 1);
+  const day = (1 + (now - jan1) / 86_400_000).toFixed(8).padStart(12, "0");
+  const year = String(new Date(now).getUTCFullYear()).slice(-2);
+  const firstLine = tle[0].slice(0, 18) + year + day + tle[0].slice(32, 68);
+  const checksum = [...firstLine].reduce((sum, character) =>
+    sum + (character === "-" ? 1 : /^\d$/.test(character) ? Number(character) : 0), 0) % 10;
+  const custom = new OrbitSource(cache, undefined,
+    { id: "custom-tle", name: "TLE feed", url: "https://example.test/tle" },
+    async () => new Response(firstLine + checksum + "\n" + tle[1] + "\n"));
+  const older = { ...omm, OBJECT_NAME: "Old ISS", NORAD_CAT_ID: 25544, EPOCH: new Date(now - 3_600_000).toISOString() };
+  const other = { ...omm, EPOCH: new Date(now - 360_000).toISOString() };
+  const invalid = { ...older, EPOCH: new Date(now + 3 * 86_400_000).toISOString() };
+  const json = new OrbitSource(cache, undefined,
+    { id: "custom-json", name: "JSON feed", url: "https://example.test/omm" },
+    async () => Response.json([older, other, invalid]));
+  const unavailable = new OrbitSource(cache, undefined,
+    { id: "custom-outage", name: "Third feed", url: "https://example.test/outage" },
+    async () => new Response("", { status: 503 }));
+  const timings = [];
+  const merged = new MergedOrbitSource([json, custom, unavailable], (timing) => timings.push(timing));
+  const { signal } = new AbortController();
+  const records = await merged.catalog(signal);
+  assert.deepEqual(records.map((record) => record.NORAD_CAT_ID).sort(), [25544, 28492]);
+  assert.equal(records.find((record) => record.NORAD_CAT_ID === 25544).OBJECT_NAME, "NORAD 25544");
+  const tleWinner = await merged.satellite(25544, signal);
+  assert.equal(tleWinner.name, "NORAD 25544");
+  assert.equal(tleWinner.source, "TLE feed");
+  assert.ok(tleWinner.epochMs > Date.parse(older.EPOCH));
+  const jsonWinner = await merged.satellite(28492, signal);
+  assert.equal(jsonWinner.name, other.OBJECT_NAME);
+  assert.equal(jsonWinner.source, "JSON feed");
+  assert.equal(jsonWinner.epochMs, Date.parse(other.EPOCH));
+  assert.ok(timings.at(-1).downloadedAtMs >= now);
+  assert.ok(timings.at(-1).refreshAtMs <= Date.now() + 5 * 60_000);
+  await assert.rejects(merged.refreshCatalog(signal), /Third feed.*503/);
+});
+
+test("manual catalog refresh bypasses a fresh cache and keeps the last download on failure", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "satellite-orbits-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directoryUrl = pathToFileURL(directory + sep);
+  const cachePath = new URL("amateur.json", directoryUrl);
+  const current = { ...omm, EPOCH: new Date().toISOString() };
+  const downloadedAtMs = Date.now() - 60_000;
+  await writeFile(cachePath, JSON.stringify({ downloadedAtMs, records: [current] }));
+  const downloadTimes = [];
+  let nextResponse = [ { ...current, OBJECT_NAME: "Updated target" } ];
+  let requests = 0;
+  const source = new OrbitSource(directoryUrl, undefined, "celestrak", async () => {
+    requests += 1;
+    return Response.json(nextResponse);
+  }, "amateur", (timestamp) => downloadTimes.push(timestamp));
+  const { signal } = new AbortController();
+  assert.deepEqual(await source.catalogTiming(), {
+    downloadedAtMs, refreshAtMs: downloadedAtMs + 2 * 3_600_000,
+  });
+  await source.catalog(signal);
+  await source.refreshCatalog(signal, true);
+  assert.equal(requests, 0);
+
+  await source.refreshCatalog(signal);
+  assert.equal(requests, 1);
+  const updated = await source.catalogTiming();
+  assert.ok(updated.downloadedAtMs > downloadedAtMs);
+  assert.equal(updated.refreshAtMs, updated.downloadedAtMs + 2 * 3_600_000);
+  assert.deepEqual(downloadTimes, [updated]);
+  assert.equal((await source.satellite(28492, signal)).name, "Updated target");
+
+  const beforeFailure = await readFile(cachePath, "utf8");
+  nextResponse = [{ ...current, EPOCH: "2025-01-01T00:00:00.000Z" }];
+  await assert.rejects(source.refreshCatalog(signal), /no current orbital elements/);
+  nextResponse = [];
+  await assert.rejects(source.refreshCatalog(signal), /no orbital records/);
+  assert.equal(await readFile(cachePath, "utf8"), beforeFailure);
+  assert.deepEqual(await source.catalogTiming(), updated);
+  assert.deepEqual(downloadTimes, [updated]);
+});
+
+test("an empty orbital feed falls back to cached elements within the live epoch limits", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "satellite-orbits-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const directoryUrl = pathToFileURL(directory + sep);
+  const cachePath = new URL("amsat.json", directoryUrl);
+  const now = Date.now();
+  const usable = { ...omm, EPOCH: new Date(now - 3 * 3_600_000).toISOString() };
+  const stale = { ...omm, NORAD_CAT_ID: 30, EPOCH: new Date(now - 8 * 86_400_000).toISOString() };
+  const cached = { downloadedAtMs: now - 3 * 3_600_000, records: [usable, stale] };
+  await writeFile(cachePath, JSON.stringify(cached));
+  const source = new OrbitSource(directoryUrl, undefined, "amsat", async () => new Response(""));
+  const { signal } = new AbortController();
+  assert.deepEqual(await source.catalog(signal), [usable]);
+  assert.equal((await source.satellite(usable.NORAD_CAT_ID, signal)).noradId, usable.NORAD_CAT_ID);
+  assert.deepEqual(JSON.parse(await readFile(cachePath, "utf8")), cached);
+  await writeFile(cachePath, JSON.stringify({ ...cached, records: [stale] }));
+  await assert.rejects(source.catalog(signal), /AMSAT returned no orbital records/);
 });
 
 test("live tracking starts at acquisition and samples wall time until loss of signal", async () => {

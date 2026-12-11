@@ -27,6 +27,10 @@ const ft991ModeCodes: Readonly<Partial<Record<string, string>>> = {
   LSB: "1", USB: "2", CW: "3", FM: "4", AM: "5", CWR: "7", FMN: "B",
   "DATA-FM": "A", PKTFM: "A", APRS: "A", "DATA-USB": "C", PKTUSB: "C", FT8: "C", FT4: "C",
 };
+const ft991ModeNames: Readonly<Partial<Record<string, string>>> = {
+  "1": "LSB", "2": "USB", "3": "CW", "4": "FM", "5": "AM", "6": "RTTY-L",
+  "7": "CW-R", "8": "DATA-L", "9": "RTTY-U", A: "DATA-FM", B: "FM-N", C: "DATA-U", D: "AM-N", E: "C4FM",
+};
 
 export interface HamlibEndpoint {
   host: string;
@@ -34,6 +38,25 @@ export interface HamlibEndpoint {
 }
 
 export class HamlibTransportError extends Error {}
+
+function capabilityModelId(caps: string[]) {
+  const digits = caps.find((line) => /^Caps dump for model:/i.test(line))
+    ?.match(/:\s*(\d+)\s*$/)?.[1];
+  return digits === undefined ? undefined : Number(digits);
+}
+
+function connectionModel(caps: string[], daemon: "rigctld" | "rotctld", expectedModel?: number) {
+  const device = daemon === "rigctld" ? "radio" : "rotator";
+  const model = caps.find((line) => /^Model name:/i.test(line))?.slice("Model name:".length).trim();
+  if (!model || caps.at(-1) !== "RPRT 0") throw new Error(`${daemon} did not report a ${device} model.`);
+  if (/\bdummy\b/i.test(model)) throw new Error(`${daemon} is running the Dummy ${device}.`);
+  const modelId = capabilityModelId(caps);
+  if (expectedModel !== undefined && modelId !== expectedModel) {
+    const actual = modelId ? ` (model ${modelId})` : " (model ID unavailable)";
+    throw new Error(`Connected to ${model}${actual}. The settings specify model ${expectedModel}.`);
+  }
+  return model;
+}
 
 export async function requirePttDisabled(endpoint: HamlibEndpoint): Promise<void> {
   const connection = await HamlibConnection.connect(endpoint, "rigctld");
@@ -146,6 +169,7 @@ class HamlibConnection {
 export class HamlibReceiver {
   private lastFrequencyHz: number | undefined;
   private modelName: string | undefined;
+  private modelId: number | undefined;
   private single?: {
     requested: boolean;
     prepared: boolean;
@@ -176,7 +200,7 @@ export class HamlibReceiver {
     txUpdatedAt?: number;
   };
 
-  private constructor(private readonly connection: HamlibConnection, private readonly vfo: ReceiveVfo) {}
+  private constructor(private connection: HamlibConnection, private readonly vfo: ReceiveVfo) {}
 
   static async connect(host: string, port: number, vfo: ReceiveVfo, signal?: AbortSignal): Promise<HamlibReceiver> {
     const connection = await HamlibConnection.connect({ host, port }, "rigctld", signal);
@@ -199,14 +223,43 @@ export class HamlibReceiver {
     }
   }
 
-  async testConnection() {
+  async testConnection(expectedModel?: number) {
     await this.requireHardware();
     const caps = await this.connection.extended("\\dump_caps", 64 * 1024);
-    const model = caps.find((line) => /^Model name:/i.test(line))?.split(":").slice(1).join(":").trim();
-    if (!model || caps.at(-1) !== "RPRT 0") throw new Error("rigctld did not report a radio model.");
-    if (/\bdummy\b/i.test(model)) throw new Error("rigctld is running the Dummy radio.");
+    const model = connectionModel(caps, "rigctld", expectedModel);
     const pttType = caps.find((line) => /^PTT type:/i.test(line))?.slice("PTT type:".length).trim();
-    return { model, pttType, frequencyHz: /^FT-817(?:ND)?$/i.test(model) ? await this.readFt817Frequency() : undefined };
+    const frequencyHz = /^FT-817(?:ND)?$/i.test(model)
+      ? await this.readFt817Frequency()
+      : await this.readAddressedFrequency("currVFO");
+    return { model, pttType, frequencyHz };
+  }
+
+  async readRadioStatus() {
+    const model = await this.readModel();
+    if (!model || /\bdummy\b/i.test(model)) throw new Error("rigctld did not identify a hardware radio.");
+    const identity = { model, modelId: this.modelId };
+    if (/^FT-991A?$/i.test(model)) {
+      const activeVfo = await this.readCurrentVfo();
+      const tx = await this.readFt991Setting("FT");
+      const txVfo = tx === "0" ? "VFOA" : tx === "1" ? "VFOB" : undefined;
+      const readVfo = async (vfo: "VFOA" | "VFOB") => {
+        const frequency = await this.readFt991Setting(vfo === "VFOA" ? "FA" : "FB");
+        if (!/^\d{9}$/.test(frequency) || !Number(frequency)) throw new Error("Invalid FT-991 frequency readback.");
+        const code = await this.readFt991ModeCode(vfo === activeVfo ? "IF" : "OI");
+        return { vfo, frequencyHz: Number(frequency), mode: ft991ModeNames[code] };
+      };
+      const vfos = [await readVfo("VFOA"), await readVfo("VFOB")];
+      const ptt = await this.readFt991Setting("TX");
+      return { ...identity, activeVfo, txVfo, split: txVfo === undefined ? undefined : txVfo !== activeVfo,
+        transmitting: /^[0-2]$/.test(ptt) ? ptt !== "0" : undefined, vfos };
+    }
+    const ft817 = /^FT-817(?:ND)?$/i.test(model);
+    const frequencyHz = ft817 ? await this.readFt817Frequency() : await this.readAddressedFrequency("currVFO");
+    const activeVfo = await (ft817 ? this.readFt817Vfo() : this.readCurrentVfo()).catch(() => undefined);
+    const mode = await this.readModeDetails("currVFO").catch(() => undefined);
+    const split = await this.readAddressedSplit("currVFO").catch(() => undefined);
+    return { ...identity, activeVfo, txVfo: split?.txVfo, split: split?.enabled,
+      vfos: [{ vfo: activeVfo ?? "Current", frequencyHz, ...mode }] };
   }
 
   async enableFt817SingleControl() {
@@ -341,16 +394,49 @@ export class HamlibReceiver {
       ft991, changed: false, ready: false };
   }
 
+  get canResumeSplit() {
+    return this.addressedSplit?.ft991 === true && this.addressedSplit.ready;
+  }
+
+  async reconnectSplit(endpoint: HamlibEndpoint) {
+    const state = this.addressedSplit;
+    if (!state?.ft991 || !state.ready) throw new Error("This split CAT session cannot be resumed.");
+    const fresh = await HamlibReceiver.connect(endpoint.host, endpoint.port, this.vfo);
+    try {
+      await fresh.requireHardware();
+      if (await fresh.readModel() !== this.modelName) throw new Error("The Hamlib radio changed during the pass.");
+      const split = await fresh.readAddressedSplit(this.vfo);
+      if (!split.enabled || split.txVfo !== state.txVfo || await fresh.readCurrentVfo() !== this.vfo ||
+          await fresh.readFt991Setting("FT") !== "1") {
+        throw new Error("The radio's split or VFO selection changed. Check the radio before restarting CAT.");
+      }
+      const rxHz = await fresh.readAddressedFrequency(this.vfo);
+      state.txHz = await fresh.readAddressedFrequency(state.txVfo);
+      this.lastFrequencyHz = rxHz;
+      this.connection.close();
+      this.connection = fresh.connection;
+    } catch (error) {
+      fresh.close();
+      throw error;
+    }
+  }
+
   private async readCurrentVfo() {
     const reply = await this.connection.extended("v");
+    if (reply.at(-1) === "RPRT -5" || reply.at(-1) === "RPRT -6") {
+      throw new HamlibTransportError(`Could not read the current VFO (${reply.at(-1)}).`);
+    }
     const vfo = reply.find((line) => line.startsWith("VFO: "))?.slice(5);
     const readback = receiveVfos.find((candidate) => candidate === vfo);
     if (reply.at(-1) !== "RPRT 0" || !readback) throw new Error("Select a supported receive VFO on the radio.");
     return readback;
   }
 
-  private async readAddressedSplit(vfo: ReceiveVfo) {
+  private async readAddressedSplit(vfo: ReceiveVfo | "currVFO") {
     const reply = await this.connection.extended(`s ${vfo}`);
+    if (reply.at(-1) === "RPRT -5" || reply.at(-1) === "RPRT -6") {
+      throw new HamlibTransportError(`Could not read split status on ${vfo} (${reply.at(-1)}).`);
+    }
     const enabled = reply.find((line) => /^Split:\s*[01]$/.test(line));
     const tx = reply.find((line) => line.startsWith("TX VFO: "))?.slice(8);
     const txVfo = receiveVfos.find((candidate) => candidate === tx);
@@ -376,8 +462,11 @@ export class HamlibReceiver {
     return true;
   }
 
-  private async readAddressedFrequency(vfo: ReceiveVfo) {
+  private async readAddressedFrequency(vfo: ReceiveVfo | "currVFO") {
     const reply = await this.connection.extended(`f ${vfo}`);
+    if (reply.at(-1) === "RPRT -5" || reply.at(-1) === "RPRT -6") {
+      throw new HamlibTransportError(`Could not read frequency on ${vfo} (${reply.at(-1)}).`);
+    }
     const frequency = reply.find((line) => /^Frequency:\s*\d+$/.test(line));
     if (reply.at(-1) !== "RPRT 0" || !frequency) throw new Error(`Could not read the frequency on ${vfo}.`);
     return Number(frequency.split(":")[1]);
@@ -469,6 +558,7 @@ export class HamlibReceiver {
       }
       const model = caps.find((line) => /^Model name:/i.test(line))?.slice("Model name:".length).trim();
       this.modelName = caps.at(-1) === "RPRT 0" ? model ?? "" : "";
+      this.modelId = capabilityModelId(caps);
     }
     return this.modelName;
   }
@@ -604,7 +694,7 @@ export class HamlibReceiver {
     return (await this.readModeDetails(vfo)).mode;
   }
 
-  private async readModeDetails(vfo: ReceiveVfo) {
+  private async readModeDetails(vfo: ReceiveVfo | "currVFO") {
     const reply = await this.connection.extended(`m ${vfo}`);
     const result = reply.at(-1);
     const mode = reply.find((line) => /^Mode:\s*[A-Z0-9-]+$/.test(line));
@@ -765,11 +855,14 @@ export class HamlibRotator {
     return { azimuthDeg: Number(azimuth), elevationDeg: Number(elevation) };
   }
 
-  async testConnection() {
+  async readIdentity(expectedModel?: number) {
     const caps = await this.connection.extended("\\dump_caps", 64 * 1024);
-    const model = caps.find((line) => /^Model name:/i.test(line))?.split(":").slice(1).join(":").trim();
-    if (!model || caps.at(-1) !== "RPRT 0") throw new Error("rotctld did not report a rotator model.");
-    if (/\bdummy\b/i.test(model)) throw new Error("rotctld is running the Dummy rotator.");
+    const model = connectionModel(caps, "rotctld", expectedModel);
+    return { model, modelId: capabilityModelId(caps) };
+  }
+
+  async testConnection(expectedModel?: number) {
+    const { model } = await this.readIdentity(expectedModel);
     return { model, ...await this.position() };
   }
 

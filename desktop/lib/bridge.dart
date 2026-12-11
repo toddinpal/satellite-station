@@ -21,6 +21,18 @@ class ProcessStationConnection implements StationConnection {
   bool _started = false;
   bool _inputClosed = false;
 
+  Future<String?> readPairingCode() async {
+    final file = File.fromUri(
+      _findProject().uri.resolve('.mobile-gateway/pairing.txt'),
+    );
+    if (!await file.exists()) return null;
+    final code = (await file.readAsString()).trim();
+    if (!code.startsWith('ss1.') || code.length > 1000) {
+      throw const FormatException('The station pairing file is invalid.');
+    }
+    return code;
+  }
+
   @override
   Stream<StationMessage> get events => _events.stream;
 

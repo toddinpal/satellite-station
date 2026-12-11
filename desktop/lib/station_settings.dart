@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:material_ui/material_ui.dart';
 
 import 'bridge.dart';
+import 'keplerian_sources.dart';
 
 class StationSettingsDialog extends StatefulWidget {
   const StationSettingsDialog({
@@ -10,11 +11,17 @@ class StationSettingsDialog extends StatefulWidget {
     required this.current,
     required this.remote,
     required this.connection,
+    this.configureDaemon,
+    this.remoteHardware = false,
+    this.canRestartHamlib = false,
   });
 
   final StationMessage current;
   final bool remote;
   final StationConnection connection;
+  final String? configureDaemon;
+  final bool remoteHardware;
+  final bool canRestartHamlib;
 
   @override
   State<StationSettingsDialog> createState() => _StationSettingsDialogState();
@@ -22,6 +29,8 @@ class StationSettingsDialog extends StatefulWidget {
 
 class _StationSettingsDialogState extends State<StationSettingsDialog> {
   final _forms = List.generate(4, (_) => GlobalKey<FormState>());
+  final _rigctldHeading = GlobalKey();
+  final _rotctldHeading = GlobalKey();
   late final _preferences = _copy(widget.current, 'preferences');
   late final _observer = _copy(widget.current, 'observer');
   late final _rotator = _copy(widget.current, 'rotator');
@@ -34,12 +43,25 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
   StationMessage _choices = const {};
   final _tests = <String, String>{};
   final _testing = <String>{};
+  final _starting = <String>{};
+  final _starts = <String, String>{};
 
   @override
   void initState() {
     super.initState();
-    if (!widget.remote) {
+    if (!widget.remote || widget.remoteHardware) {
       _events = widget.connection.events.listen(_receive);
+    }
+    if (widget.configureDaemon case final daemon?) {
+      if (!widget.remote) _section = 2;
+      final key = daemon == 'rotctld' ? _rotctldHeading : _rigctldHeading;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (key.currentContext case final BuildContext heading when mounted) {
+          unawaited(Scrollable.ensureVisible(heading));
+        }
+      });
+    }
+    if (!widget.remote) {
       widget.connection.send({'command': 'hamlibChoices'});
     }
   }
@@ -53,6 +75,30 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
   void _receive(StationMessage event) {
     if (!mounted) return;
     if (event['type'] == 'hamlibChoices') setState(() => _choices = event);
+    if (event case {
+      'type': 'hamlibStartup',
+      'daemon': final String daemon,
+    } when _starting.contains(daemon)) {
+      setState(() {
+        _starting.remove(daemon);
+        _starts[daemon] = switch (event['status']) {
+          'started' => 'Started on ${event['address']}',
+          'restarted' => 'Restarted on ${event['address']}',
+          'existing' => 'Already listening on ${event['address']}',
+          _ => event['message'] as String? ?? 'Startup failed',
+        };
+      });
+    }
+    if (event['type'] == 'error' &&
+        (event['operation'] == 'startHamlib' ||
+            event['operation'] == 'restartHamlib')) {
+      setState(() {
+        for (final daemon in _starting) {
+          _starts[daemon] = event['message'] as String? ?? 'Startup failed';
+        }
+        _starting.clear();
+      });
+    }
     if (event['type'] != 'hamlibTest') return;
     final daemon = event['daemon'] as String;
     if (!_testing.contains(daemon)) return;
@@ -75,6 +121,23 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
       }
     });
   }
+
+  Widget _startButton(String daemon, {bool restart = false}) => OutlinedButton(
+    onPressed: _starting.contains(daemon)
+        ? null
+        : () {
+            setState(() {
+              _starting.add(daemon);
+              _starts[daemon] =
+                  '${restart ? 'Restarting' : 'Starting'} $daemon…';
+            });
+            widget.connection.send({
+              'command': restart ? 'restartHamlib' : 'startHamlib',
+              'daemon': daemon,
+            });
+          },
+    child: Text('${restart ? 'Restart' : 'Start'} $daemon'),
+  );
 
   StationMessage _copy(StationMessage map, String key) =>
       Map<String, dynamic>.of(map[key] as StationMessage? ?? const {});
@@ -273,7 +336,40 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
       if (serial.isNotEmpty) serial,
     };
     return [
-      Text(name, style: Theme.of(context).textTheme.titleMedium),
+      Wrap(
+        key: radio ? _rigctldHeading : _rotctldHeading,
+        spacing: 12,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Text(name, style: Theme.of(context).textTheme.titleMedium),
+          _startButton(name),
+          if (widget.canRestartHamlib) _startButton(name, restart: true),
+          OutlinedButton(
+            onPressed: _testing.contains(name)
+                ? null
+                : () {
+                    final address =
+                        _preferences[addressKey] as String? ?? defaultAddress;
+                    final problem = _addressError(address, false);
+                    setState(() {
+                      if (problem == null) _testing.add(name);
+                      _tests[name] = problem ?? 'Checking $address…';
+                    });
+                    if (problem == null) {
+                      widget.connection.send({
+                        'command': 'testHamlib',
+                        'daemon': name,
+                        'address': address,
+                        'model': values['model'] ?? model,
+                      });
+                    }
+                  },
+            child: Text('Test $name connection'),
+          ),
+        ],
+      ),
+      if (_tests[name] case final result?) Text(result, semanticsLabel: result),
+      if (_starts[name] case final result?) Text(result),
       _text(
         _preferences,
         addressKey,
@@ -281,28 +377,6 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
         defaultAddress,
         validate: (value) => _addressError(value, autoStart),
       ),
-      OutlinedButton(
-        onPressed: _testing.contains(name)
-            ? null
-            : () {
-                final address =
-                    _preferences[addressKey] as String? ?? defaultAddress;
-                final problem = _addressError(address, false);
-                setState(() {
-                  if (problem == null) _testing.add(name);
-                  _tests[name] = problem ?? 'Checking $address…';
-                });
-                if (problem == null) {
-                  widget.connection.send({
-                    'command': 'testHamlib',
-                    'daemon': name,
-                    'address': address,
-                  });
-                }
-              },
-        child: Text('Test $name connection'),
-      ),
-      if (_tests[name] case final result?) Text(result, semanticsLabel: result),
       SwitchListTile(
         contentPadding: EdgeInsets.zero,
         dense: true,
@@ -429,14 +503,36 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                       89.9,
                       unit: '°',
                     ),
-                    _choice('orbitSource', 'Orbit source', 'amsat', const {
-                      'amsat': 'AMSAT',
-                      'celestrak': 'CelesTrak',
-                    }),
+                    KeplerianSourcesEditor(
+                      preferences: _preferences,
+                      allowEditing: !remote,
+                      onChanged: () => setState(() {}),
+                    ),
                     _choice('plot', 'Default plot', 'sky', const {
                       'sky': 'Sky plot',
                       'world': 'World map',
                     }),
+                    if (remote && widget.remoteHardware) ...[
+                      const Divider(),
+                      Text(
+                        'Hamlib',
+                        style: Theme.of(context).textTheme.titleMedium,
+                      ),
+                      for (final daemon in ['rigctld', 'rotctld']) ...[
+                        Wrap(
+                          key: daemon == 'rigctld'
+                              ? _rigctldHeading
+                              : _rotctldHeading,
+                          spacing: 6,
+                          children: [
+                            _startButton(daemon),
+                            if (widget.canRestartHamlib)
+                              _startButton(daemon, restart: true),
+                          ],
+                        ),
+                        if (_starts[daemon] case final result?) Text(result),
+                      ],
+                    ],
                   ]),
                   if (!remote) ...[
                     _panel(1, [
@@ -504,11 +600,30 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                       ),
                     ]),
                     _panel(2, [
+                      const Text(
+                        'Start uses the saved settings for each daemon.',
+                      ),
+                      if (widget.canRestartHamlib)
+                        const Text(
+                          'Restart keeps the arguments of the running daemon.',
+                        ),
                       ..._daemon(radio: true),
                       const Divider(),
                       ..._daemon(radio: false),
                     ]),
                     _panel(3, [
+                      SwitchListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Return Home after a pass'),
+                        subtitle: const Text(
+                          'After LOS when the rotator followed the pass',
+                        ),
+                        value: _preferences['homeAfterPass'] == true,
+                        onChanged: (enabled) => setState(
+                          () => _preferences['homeAfterPass'] = enabled,
+                        ),
+                      ),
                       _number(
                         _rotator,
                         'minAzimuthDeg',

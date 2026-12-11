@@ -88,6 +88,22 @@ test("live CAT identifies Hamlib's simulated radio before tuning", async (t) => 
   } finally { rig.close(); }
 });
 
+test("radio connection test checks the configured model and reads the active VFO without writes", async (t) => {
+  const { port, seen } = await fakeHamlib(t, "1", (command) => {
+    if (command === "+\\get_info") return "Info: FT-991\nRPRT 0";
+    if (command === "+\\dump_caps") return "Caps dump for model: 1035\nModel name: FT-991\nPTT type: None\nRPRT 0";
+    if (command === "+f currVFO") return "Frequency: 437800000\nRPRT 0";
+    throw new Error(`Unexpected command ${command}`);
+  });
+  const rig = await HamlibReceiver.connect("127.0.0.1", port, "VFOA");
+  try {
+    await assert.rejects(rig.testConnection(3011), /FT-991 \(model 1035\).*settings specify model 3011/);
+    assert.deepEqual(seen, ["\\chk_vfo", "+\\get_info", "+\\dump_caps"]);
+    assert.deepEqual(await rig.testConnection(1035), { model: "FT-991", pttType: "None", frequencyHz: 437_800_000 });
+    assert.equal(seen.at(-1), "+f currVFO");
+  } finally { rig.close(); }
+});
+
 test("FT-817 readback decodes physical frequency and rejects echoed commands", async (t) => {
   for (const [answer, expected] of [["0x43 0x67 0x94 0x76 0x01", 436_794_760],
     ["0xaa 0xbb 0xcc 0xdd 0x03", undefined]]) {

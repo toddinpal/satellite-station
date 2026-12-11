@@ -18,6 +18,23 @@ export function matchesCablePosition(saved: Pointing, measured: Pointing): boole
     Math.abs(measured.elevationDeg - saved.elevationDeg) <= 1;
 }
 
+export async function restartCheckingCablePosition(
+  checkpoint: SavedCablePosition | undefined,
+  readPosition: () => Promise<Pointing>,
+  restart: () => Promise<"existing" | "started" | "restarted">,
+) {
+  const before = checkpoint && await readPosition().catch(() => undefined);
+  const status = await restart();
+  if (status !== "restarted" || !checkpoint || !before || !matchesCablePosition(checkpoint, before)) {
+    return { status };
+  }
+  const after = await readPosition().catch(() => undefined);
+  if (!after || !matchesCablePosition(before, after) || !matchesCablePosition(checkpoint, after)) {
+    return { status };
+  }
+  return { status, position: after };
+}
+
 export async function readCablePosition(path: string): Promise<SavedCablePosition | undefined> {
   try {
     const record = JSON.parse(await readFile(path, "utf8")) as SavedCablePosition;

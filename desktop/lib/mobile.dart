@@ -3,8 +3,10 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:mobile_scanner/mobile_scanner.dart';
 
-import 'main.dart' show StationApp;
+import 'bridge.dart' show StationMessage;
+import 'main.dart' show StationApp, stationAppName;
 import 'mobile_connection.dart';
 
 void main() {
@@ -20,25 +22,86 @@ class MobileStation extends StatefulWidget {
 }
 
 class _MobileStationState extends State<MobileStation> {
+  static const _store = MethodChannel('satellite_station/pairing');
   final _pairingCode = TextEditingController();
   MobileStationConnection? _station;
+  StreamSubscription<bool>? _pairingEvents;
+  StationPairing? _savedPairing;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_readPairing());
+  }
+
+  Future<void> _readPairing() async {
+    try {
+      final code = await _store.invokeMethod<String>('read');
+      if (mounted && code != null && _savedPairing == null) {
+        final pairing = StationPairing.parse(code);
+        setState(() => _savedPairing = pairing);
+      }
+    } on Exception {
+      // Pairing by QR or text still works if local storage is unavailable.
+    }
+  }
+
+  Future<void> _remember(MobileStationConnection station) async {
+    final code = station.pairing.encode();
+    if (_savedPairing?.encode() == code) return;
+    try {
+      await _store.invokeMethod<void>('save', code);
+      if (mounted && _station == station) {
+        setState(() => _savedPairing = station.pairing);
+      }
+    } on Exception {
+      // The authenticated session can still be used.
+    }
+  }
+
+  Future<void> _forget() async {
+    try {
+      await _store.invokeMethod<void>('clear');
+      if (mounted) setState(() => _savedPairing = null);
+    } on Exception {
+      if (mounted)
+        setState(() => _error = 'Could not remove the saved pairing.');
+    }
+  }
 
   void _connect() {
     try {
-      final pairing = StationPairing.parse(_pairingCode.text);
-      _pairingCode.clear();
-      setState(() {
-        _station = MobileStationConnection(pairing);
-        _error = null;
-      });
+      _openStation(StationPairing.parse(_pairingCode.text));
     } on FormatException catch (error) {
       setState(() => _error = error.message);
     }
   }
 
+  Future<void> _scanPairingCode(BuildContext context) async {
+    final pairing = await Navigator.of(context).push<StationPairing>(
+      MaterialPageRoute(builder: (_) => const _PairingScanner()),
+    );
+    if (mounted && pairing != null) _openStation(pairing);
+  }
+
+  void _openStation(StationPairing pairing) {
+    _pairingCode.clear();
+    unawaited(_pairingEvents?.cancel());
+    if (_station case final previous?) unawaited(previous.close());
+    final station = MobileStationConnection(pairing);
+    _pairingEvents = station.attached.stream.listen((connected) {
+      if (connected && _station == station) unawaited(_remember(station));
+    });
+    setState(() {
+      _station = station;
+      _error = null;
+    });
+  }
+
   void _disconnect() {
     final station = _station;
+    unawaited(_pairingEvents?.cancel());
     setState(() => _station = null);
     if (station != null) unawaited(station.close());
   }
@@ -46,6 +109,7 @@ class _MobileStationState extends State<MobileStation> {
   @override
   void dispose() {
     _pairingCode.dispose();
+    unawaited(_pairingEvents?.cancel());
     if (_station case final station?) unawaited(station.close());
     super.dispose();
   }
@@ -59,11 +123,12 @@ class _MobileStationState extends State<MobileStation> {
         remoteActions: _ReceiveControls(
           station: station,
           disconnect: _disconnect,
+          reconnect: () => _openStation(station.pairing),
         ),
       );
     }
     return MaterialApp(
-      title: 'Satellite Station',
+      title: stationAppName,
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         colorScheme: ColorScheme.fromSeed(
@@ -87,8 +152,21 @@ class _MobileStationState extends State<MobileStation> {
                       child: Icon(Icons.satellite_alt_outlined, size: 38),
                     ),
                     const SizedBox(height: 16),
+                    if (_savedPairing case final saved?) ...[
+                      Text('Saved station · ${saved.host}:${saved.port}'),
+                      const SizedBox(height: 6),
+                      FilledButton(
+                        onPressed: () => _openStation(saved),
+                        child: const Text('Reconnect'),
+                      ),
+                      TextButton(
+                        onPressed: _forget,
+                        child: const Text('Forget saved station'),
+                      ),
+                      const SizedBox(height: 10),
+                    ],
                     const Text(
-                      'Satellite Station',
+                      stationAppName,
                       style: TextStyle(
                         fontSize: 30,
                         fontWeight: FontWeight.w700,
@@ -96,8 +174,16 @@ class _MobileStationState extends State<MobileStation> {
                     ),
                     const SizedBox(height: 12),
                     const Text(
-                      'Join the same Wi-Fi network as the station laptop. '
-                      'Paste the pairing code shown by the station gateway.',
+                      'Join the same Wi-Fi network as the station laptop, '
+                      'then scan or paste its pairing code.',
+                    ),
+                    const SizedBox(height: 16),
+                    Builder(
+                      builder: (context) => OutlinedButton.icon(
+                        onPressed: () => _scanPairingCode(context),
+                        icon: const Icon(Icons.qr_code_scanner),
+                        label: const Text('Scan QR code'),
+                      ),
                     ),
                     const SizedBox(height: 20),
                     TextField(
@@ -127,7 +213,11 @@ class _MobileStationState extends State<MobileStation> {
                     const SizedBox(height: 18),
                     FilledButton(
                       onPressed: _connect,
-                      child: const Text('Connect'),
+                      child: Text(
+                        _savedPairing == null
+                            ? 'Connect'
+                            : 'Connect with new code',
+                      ),
                     ),
                   ],
                 ),
@@ -140,11 +230,80 @@ class _MobileStationState extends State<MobileStation> {
   }
 }
 
+class _PairingScanner extends StatefulWidget {
+  const _PairingScanner();
+
+  @override
+  State<_PairingScanner> createState() => _PairingScannerState();
+}
+
+class _PairingScannerState extends State<_PairingScanner> {
+  bool _accepted = false;
+  bool _invalidCode = false;
+
+  void _onDetect(BarcodeCapture capture) {
+    if (_accepted || !mounted || ModalRoute.of(context)?.isCurrent != true) {
+      return;
+    }
+    for (final barcode in capture.barcodes) {
+      final code = barcode.rawValue;
+      if (barcode.format != BarcodeFormat.qrCode || code == null) continue;
+      try {
+        final pairing = StationPairing.parse(code);
+        _accepted = true;
+        Navigator.of(context).pop(pairing);
+        return;
+      } on FormatException {
+        if (!_invalidCode) setState(() => _invalidCode = true);
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    appBar: AppBar(title: const Text('Scan station QR code')),
+    body: SafeArea(
+      child: Column(
+        children: [
+          Expanded(
+            child: MobileScanner(
+              onDetect: _onDetect,
+              errorBuilder: (context, error) => const Center(
+                child: Padding(
+                  padding: EdgeInsets.all(16),
+                  child: Text(
+                    'Camera unavailable. Go back to paste the pairing code.',
+                    textAlign: TextAlign.center,
+                  ),
+                ),
+              ),
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.all(16),
+            child: Text(
+              _invalidCode
+                  ? 'Use the QR code from your Satellite Station station gateway.'
+                  : 'Point the camera at the station pairing QR code.',
+              textAlign: TextAlign.center,
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
 class _ReceiveControls extends StatefulWidget {
-  const _ReceiveControls({required this.station, required this.disconnect});
+  const _ReceiveControls({
+    required this.station,
+    required this.disconnect,
+    required this.reconnect,
+  });
 
   final MobileStationConnection station;
   final VoidCallback disconnect;
+  final VoidCallback reconnect;
 
   @override
   State<_ReceiveControls> createState() => _ReceiveControlsState();
@@ -153,20 +312,97 @@ class _ReceiveControls extends StatefulWidget {
 class _ReceiveControlsState extends State<_ReceiveControls> {
   static const _audio = MethodChannel('satellite_station/receive_audio');
   late final StreamSubscription<bool> _connection;
+  late final StreamSubscription<StationMessage> _stationEvents;
   late final AppLifecycleListener _lifecycle;
   HttpClient? _client;
   bool _playing = false;
   String? _error;
+  StationMessage? _control;
+  bool _requestingControl = false;
+  String? _controlError;
 
   @override
   void initState() {
     super.initState();
     _connection = widget.station.attached.stream.listen((connected) {
       if (!mounted) return;
-      if (!connected) _stop();
+      if (!connected) {
+        _stop();
+        if (_control?['waiting'] == true) _keepScreenOn(false);
+        _control = null;
+      }
       setState(() {});
     });
+    _stationEvents = widget.station.events.listen((event) {
+      if (event['type'] == 'stationControl' && mounted) {
+        final wasWaiting = _control?['waiting'] == true;
+        final waiting = event['waiting'] == true;
+        if (wasWaiting != waiting) _keepScreenOn(waiting);
+        setState(() => _control = event);
+      }
+    });
     _lifecycle = AppLifecycleListener(onPause: _stop);
+  }
+
+  void _keepScreenOn(bool enabled) {
+    unawaited(_audio.invokeMethod<void>('keepScreenOn', enabled));
+  }
+
+  Future<void> _takeControl() async {
+    final status = _control;
+    if (_requestingControl || !widget.station.connected || status == null) {
+      return;
+    }
+    final waiting = status['waiting'] == true;
+    final pass = status['pass'] as StationMessage?;
+    final passId = pass?['id'] as int?;
+    String? action = waiting ? 'cancel' : 'take';
+    if (!waiting && passId != null) {
+      final name = pass?['name'] as String? ?? 'the current satellite';
+      final los = DateTime.tryParse(
+        pass?['endsAt'] as String? ?? '',
+      )?.toLocal();
+      action = await showDialog<String>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Desktop pass in progress'),
+          content: Text(
+            'The desktop is tracking $name.'
+            '${los == null ? '' : ' LOS is expected at '
+                      '${MaterialLocalizations.of(context).formatTimeOfDay(TimeOfDay.fromDateTime(los))}.'}'
+            ' Wait for the pass to finish or stop it now and take control.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(context, 'wait'),
+              child: const Text('Wait until LOS'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, 'stop'),
+              child: const Text('Stop pass and take control'),
+            ),
+          ],
+        ),
+      );
+    }
+    if (!mounted || action == null || !widget.station.connected) return;
+    setState(() {
+      _requestingControl = true;
+      _controlError = null;
+    });
+    try {
+      await widget.station.requestControl(action, passId: passId);
+    } on HttpException catch (error) {
+      if (mounted) setState(() => _controlError = error.message);
+    } on Exception catch (error) {
+      if (mounted) setState(() => _controlError = error.toString());
+    } finally {
+      if (mounted) setState(() => _requestingControl = false);
+    }
   }
 
   void _stop() {
@@ -237,6 +473,8 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
   void dispose() {
     _lifecycle.dispose();
     unawaited(_connection.cancel());
+    unawaited(_stationEvents.cancel());
+    if (_control?['waiting'] == true) _keepScreenOn(false);
     _client?.close(force: true);
     _client = null;
     unawaited(_audio.invokeMethod<void>('stop'));
@@ -251,6 +489,20 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
         crossAxisAlignment: WrapCrossAlignment.center,
         spacing: 8,
         children: [
+          if (widget.station.connectionLost)
+            FilledButton(
+              onPressed: widget.reconnect,
+              child: const Text('Reconnect'),
+            ),
+          if (_control case final status? when status['allowed'] != true)
+            FilledButton(
+              onPressed: widget.station.connected && !_requestingControl
+                  ? _takeControl
+                  : null,
+              child: Text(
+                status['waiting'] == true ? 'Cancel takeover' : 'Take control',
+              ),
+            ),
           FilledButton.tonalIcon(
             onPressed: !widget.station.connected
                 ? null
@@ -274,6 +526,14 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
           ),
         ],
       ),
+      if (_control?['waiting'] == true)
+        const Text('Control will transfer after the desktop pass stops.'),
+      if ((_controlError ?? _control?['message'] as String?)
+          case final message?)
+        Text(
+          message,
+          style: TextStyle(color: Theme.of(context).colorScheme.error),
+        ),
       if (_error case final message?)
         Text(
           message,

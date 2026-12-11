@@ -7,8 +7,14 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { type HamlibEndpoint } from "./hamlib.js";
 import { isLoopback, type DaemonSettings } from "./station-settings.js";
+import { restartWindowsHamlib } from "./windows-hamlib-restart.js";
 
 export type Daemon = "rigctld" | "rotctld";
+export class HamlibStartupError extends Error {
+  constructor(message: string, readonly logPath: string, cause: unknown) {
+    super(message, { cause });
+  }
+}
 const exec = promisify(execFile);
 
 function daemonExecutable(kind: Daemon, directory: string) {
@@ -44,7 +50,7 @@ export async function hamlibChoices(stationFile: string) {
   return { rigctld: rigs, rotctld: rotators, serial };
 }
 
-function probe(address: HamlibEndpoint): Promise<boolean> {
+export function probeHamlibPort(address: HamlibEndpoint): Promise<boolean> {
   return new Promise((resolve, reject) => {
     const socket = createConnection(address);
     socket.setTimeout(1000);
@@ -63,13 +69,14 @@ export async function startHamlibDaemon(
   if (!isLoopback(address.host)) throw new Error("Automatic startup is only available for local services.");
   signal.throwIfAborted();
   // Just checking whether the port is occupied must never send a hardware command.
-  if (await probe(address)) return "existing";
+  if (await probeHamlibPort(address)) return "existing";
   // A localhost listener may be bound to either address family.
   if (address.host === "localhost") {
-    if (await probe({ ...address, host: "::1" })) return "existing";
+    if (await probeHamlibPort({ ...address, host: "::1" })) return "existing";
     address = { ...address, host: "127.0.0.1" };
   }
   signal.throwIfAborted();
+  if (!settings.serial || settings.serial.startsWith("-")) throw new Error(`Save a local serial device for ${kind} first.`);
   const directory = dirname(resolve(stationFile));
   const executable = settings.executable || daemonExecutable(kind, directory);
   const args = [
@@ -84,8 +91,8 @@ export async function startHamlibDaemon(
     args.push("-C", "timeout=1500,retry=0");
   }
 
-  const logName = `${kind}-startup.log`;
-  const log = await open(join(directory, logName), "w", 0o600);
+  const logPath = join(directory, `${kind}-startup.log`);
+  const log = await open(logPath, "w", 0o600);
   let started = false;
   const child = spawn(executable, args, {
     cwd: directory, detached: true, windowsHide: true, stdio: ["ignore", log.fd, log.fd],
@@ -98,17 +105,32 @@ export async function startHamlibDaemon(
       await delay(350, undefined, { signal });
       if (failure) throw failure;
       if (child.exitCode !== null || child.signalCode !== null) {
-        throw new Error(`${kind} exited during startup. See ${logName} in the station folder.`);
+        throw new Error(`${kind} exited during startup.`);
       }
-      if (await probe(address)) {
+      if (await probeHamlibPort(address)) {
         started = true;
         child.unref();
         return "started";
       }
     }
-    throw new Error(`${kind} did not open port ${address.port}. See ${logName} in the station folder.`);
+    throw new Error(`${kind} did not open port ${address.port}.`);
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new HamlibStartupError(error instanceof Error ? error.message : String(error), logPath, error);
   } finally {
     if (!started) child.kill();
     await log.close();
   }
+}
+
+export async function restartHamlibDaemon(
+  kind: Daemon, settings: DaemonSettings, address: HamlibEndpoint, stationFile: string,
+  signal: AbortSignal, receiveOnly = false,
+): Promise<"existing" | "started" | "restarted"> {
+  if (!isLoopback(address.host)) throw new Error("Restart requires a local Hamlib daemon.");
+  if (process.platform !== "win32") throw new Error("Restarting a running Hamlib daemon is available on Windows.");
+  signal.throwIfAborted();
+  const result = await restartWindowsHamlib(kind, address, dirname(resolve(stationFile)), receiveOnly);
+  if (result === "restarted") return result;
+  return startHamlibDaemon(kind, settings, address, stationFile, signal);
 }

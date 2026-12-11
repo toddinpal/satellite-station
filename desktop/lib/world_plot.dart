@@ -1,9 +1,31 @@
-import 'package:flutter/gestures.dart';
-import 'package:material_ui/material_ui.dart';
+import 'dart:math' as math;
 
+import 'package:flutter_map/flutter_map.dart';
+import 'package:latlong2/latlong.dart';
+import 'package:material_ui/material_ui.dart';
+import 'package:url_launcher/url_launcher.dart';
+
+import 'amsat_status.dart';
+import 'basic_map_labels.dart';
+import 'city_lights_texture.dart';
+import 'map_display_options.dart';
+import 'map_view.dart';
+import 'round_world_map.dart';
+import 'satellite_tooltip.dart';
+import 'world_map_chrome.dart';
 import 'world_map_layers.dart';
 
+export 'map_view.dart';
 export 'world_map_layers.dart' show MapLayer;
+
+const _tileUrl = String.fromEnvironment(
+  'SATELLITE_MAP_TILES',
+  defaultValue: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+);
+final _worldBounds = LatLngBounds(
+  const LatLng(-mercatorLimit, -180),
+  const LatLng(mercatorLimit, 180),
+);
 
 class WorldPlot extends StatefulWidget {
   const WorldPlot({
@@ -19,11 +41,13 @@ class WorldPlot extends StatefulWidget {
     this.sun,
     this.moon,
     required this.layers,
-    required this.onLayerChanged,
+    required this.basemap,
+    required this.view,
+    required this.onDisplayChanged,
   });
 
   final String? name;
-  final String? comment;
+  final AmsatCatalogComment? comment;
   final num? latitude;
   final num? longitude;
   final num? observerLatitude;
@@ -33,47 +57,21 @@ class WorldPlot extends StatefulWidget {
   final List<dynamic>? sun;
   final List<dynamic>? moon;
   final Set<MapLayer> layers;
-  final ValueChanged<MapLayer> onLayerChanged;
+  final Basemap basemap;
+  final MapView view;
+  final void Function(MapView, Set<MapLayer>, Basemap?) onDisplayChanged;
 
   @override
   State<WorldPlot> createState() => _WorldPlotState();
 }
 
 class _WorldPlotState extends State<WorldPlot> {
-  final _viewport = TransformationController();
-  bool _dragging = false;
+  final _map = MapController();
 
   @override
   void dispose() {
-    _viewport.dispose();
+    _map.dispose();
     super.dispose();
-  }
-
-  void _place(Size size, double scale, Offset anchor) {
-    final center = size.center(Offset.zero);
-    final dx = (center.dx - anchor.dx * scale).clamp(
-      size.width * (1 - scale),
-      0.0,
-    );
-    final dy = (center.dy - anchor.dy * scale).clamp(
-      size.height * (1 - scale),
-      0.0,
-    );
-    _viewport.value = Matrix4.diagonal3Values(scale, scale, 1)
-      ..setTranslationRaw(dx, dy, 0);
-  }
-
-  void _zoom(Size size, double factor) => _place(
-    size,
-    (_viewport.value.getMaxScaleOnAxis() * factor).clamp(1.0, 12.0),
-    _viewport.toScene(size.center(Offset.zero)),
-  );
-
-  void _keepScrollOnMap(PointerSignalEvent event) {
-    if (event is PointerScrollEvent && event.scrollDelta != Offset.zero) {
-      // The viewer handles the signal. Claim it before the dashboard scroll view does.
-      GestureBinding.instance.pointerSignalResolver.register(event, (_) {});
-    }
   }
 
   @override
@@ -85,9 +83,13 @@ class _WorldPlotState extends State<WorldPlot> {
     ]);
     final sun = worldPoint(widget.sun);
     final moon = worldPoint(widget.moon);
+    final round = widget.view.projection.isRound;
+    final terrain = !round && widget.basemap == Basemap.terrain;
+    final bundled = round || widget.basemap != Basemap.openStreetMap;
+    final showCityLights = widget.layers.contains(MapLayer.cityLights);
     final location = satellite == null
         ? 'Waiting for a satellite position'
-        : '${widget.name ?? 'Satellite'} · ${_coordinates(satellite)}';
+        : '${widget.name ?? 'Satellite'} · ${worldCoordinates(satellite)}';
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -96,308 +98,407 @@ class _WorldPlotState extends State<WorldPlot> {
           spacing: 5,
           runSpacing: 3,
           children: [
-            for (final (layer, name, description) in const [
-              (
-                MapLayer.footprint,
-                'Footprint',
-                'Geometric radio horizon at 0° elevation',
+            PopupMenuButton<MapProjection>(
+              tooltip: 'Map projection',
+              initialValue: widget.view.projection,
+              onSelected: (projection) => widget.onDisplayChanged(
+                widget.view.copyWith(projection: projection),
+                widget.layers,
+                null,
               ),
-              (
-                MapLayer.grid,
-                'Maidenhead',
-                'Maidenhead fields and grid squares',
+              itemBuilder: (context) => [
+                for (final projection in MapProjection.values)
+                  CheckedPopupMenuItem(
+                    value: projection,
+                    checked: widget.view.projection == projection,
+                    child: Text(projection.label),
+                  ),
+              ],
+              child: _MapMenuLabel(widget.view.projection.label),
+            ),
+            TextButton.icon(
+              style: TextButton.styleFrom(
+                visualDensity: VisualDensity.compact,
+                padding: const EdgeInsets.symmetric(horizontal: 7),
+                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
               ),
-              (MapLayer.sun, 'Sun', 'Subsolar point'),
-              (MapLayer.moon, 'Moon', 'Sublunar point'),
-              (MapLayer.daylight, 'Day/night', 'Shade the night side of Earth'),
-            ])
-              Tooltip(
-                message: description,
-                child: FilterChip(
-                  label: Text(name),
-                  selected: widget.layers.contains(layer),
-                  visualDensity: VisualDensity.compact,
-                  materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  onSelected: (_) => widget.onLayerChanged(layer),
-                ),
-              ),
+              onPressed: () async {
+                final options = await showMapDisplayOptions(
+                  context,
+                  widget.view,
+                  widget.layers,
+                  widget.basemap,
+                );
+                if (mounted && options != null) {
+                  if (options.basemap == Basemap.terrain &&
+                      !widget.view.projection.isRound &&
+                      observer != null) {
+                    final camera = _map.camera;
+                    _map.move(_latLng(observer), (camera.minZoom ?? 0) + 1.23);
+                  }
+                  widget.onDisplayChanged(
+                    options.view,
+                    options.layers,
+                    options.basemap,
+                  );
+                }
+              },
+              icon: const Icon(Icons.tune, size: 16),
+              label: const Text('Map options'),
+            ),
           ],
         ),
         const SizedBox(height: 4),
         AspectRatio(
-          aspectRatio: 2,
+          aspectRatio: round ? 1.75 : 2,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(7),
-            child: LayoutBuilder(
-              builder: (context, bounds) {
-                final size = bounds.biggest;
-                return Stack(
-                  fit: StackFit.expand,
-                  children: [
-                    MouseRegion(
-                      cursor: _dragging
-                          ? SystemMouseCursors.grabbing
-                          : SystemMouseCursors.grab,
-                      child: InteractiveViewer(
-                        transformationController: _viewport,
-                        minScale: 1,
-                        maxScale: 12,
-                        onInteractionUpdate: (details) {
-                          if (!_dragging &&
-                              details.focalPointDelta != Offset.zero) {
-                            setState(() => _dragging = true);
-                          }
-                        },
-                        onInteractionEnd: (_) {
-                          if (_dragging) setState(() => _dragging = false);
-                        },
-                        child: Listener(
-                          behavior: HitTestBehavior.opaque,
-                          onPointerSignal: _keepScrollOnMap,
-                          child: Stack(
-                            fit: StackFit.expand,
-                            children: [
-                              const Image(
-                                image: AssetImage('assets/political-world.png'),
-                                fit: BoxFit.fill,
-                                excludeFromSemantics: true,
-                              ),
-                              ValueListenableBuilder<Matrix4>(
-                                valueListenable: _viewport,
-                                builder: (context, transform, _) {
-                                  final zoom = transform.getMaxScaleOnAxis();
-                                  final visible = Rect.fromPoints(
-                                    _viewport.toScene(Offset.zero),
-                                    _viewport.toScene(
-                                      Offset(size.width, size.height),
-                                    ),
-                                  );
-                                  return Stack(
-                                    fit: StackFit.expand,
-                                    children: [
-                                      Semantics(
-                                        label: 'Satellite ground track',
-                                        child: CustomPaint(
-                                          painter: WorldMapLayers(
-                                            layers: widget.layers,
-                                            satellite: satellite,
-                                            heightKm: widget.heightKm,
-                                            sun: sun,
-                                            track: widget.track,
-                                            zoom: zoom,
-                                            visible: visible,
+            child: CityLightsTexture(
+              enabled: showCityLights,
+              round: round,
+              builder: (cityLights) => Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (round)
+                    if (observer == null)
+                      const Center(
+                        child: Text(
+                          'Set an observer location to center the map',
+                        ),
+                      )
+                    else
+                      RoundWorldMap(
+                        view: widget.view,
+                        layers: widget.layers,
+                        observer: observer,
+                        satellite: satellite,
+                        name: widget.name,
+                        comment: widget.comment,
+                        heightKm: widget.heightKm,
+                        sun: sun,
+                        moon: moon,
+                        track: widget.track,
+                        cityLights: cityLights,
+                      )
+                  else
+                    LayoutBuilder(
+                      builder: (context, constraints) {
+                        final overview =
+                            math.log(constraints.maxWidth / 256) / math.ln2 +
+                            1e-8;
+                        final maximum = overview + math.log(12) / math.ln2;
+                        return FlutterMap(
+                          mapController: _map,
+                          options: MapOptions(
+                            initialCenter: terrain && observer != null
+                                ? _latLng(observer)
+                                : const LatLng(0, 0),
+                            initialZoom: terrain && observer != null
+                                ? overview + 1.23
+                                : overview,
+                            minZoom: overview,
+                            maxZoom: maximum,
+                            backgroundColor: const Color(0xFF24364A),
+                            cameraConstraint: CameraConstraint.contain(
+                              bounds: _worldBounds,
+                            ),
+                            interactionOptions: const InteractionOptions(
+                              flags:
+                                  InteractiveFlag.all & ~InteractiveFlag.rotate,
+                            ),
+                          ),
+                          children: [
+                            OverlayImageLayer(
+                              overlayImages: [
+                                OverlayImage(
+                                  bounds: _worldBounds,
+                                  imageProvider: AssetImage(
+                                    switch (widget.basemap) {
+                                      Basemap.terrain =>
+                                        'assets/terrain-world.jpg',
+                                      Basemap.basic => 'assets/basic-world.png',
+                                      Basemap.openStreetMap =>
+                                        'assets/political-world-mercator.png',
+                                    },
+                                  ),
+                                ),
+                              ],
+                            ),
+                            if (bundled) ...[
+                              if (widget.view.details.contains(
+                                MapDetail.labels,
+                              ))
+                                Builder(
+                                  builder: (context) {
+                                    final camera = MapCamera.of(context);
+                                    return BasicMapLabels(
+                                      zoom: camera.zoom,
+                                      project: camera.getOffsetFromOrigin,
+                                    );
+                                  },
+                                ),
+                            ] else
+                              const _OpenStreetMapTiles(),
+                            Builder(
+                              builder: (context) {
+                                final camera = MapCamera.of(context);
+                                return SizedBox.expand(
+                                  child: IgnorePointer(
+                                    child: Semantics(
+                                      container: true,
+                                      label: 'Satellite ground track',
+                                      child: CustomPaint(
+                                        painter: WorldMapLayers(
+                                          layers: widget.layers,
+                                          satellite: satellite,
+                                          heightKm: widget.heightKm,
+                                          sun: sun,
+                                          track: widget.track,
+                                          view: widget.view,
+                                          terrain: terrain,
+                                          cityLights: cityLights,
+                                          worldWidth: camera.crs.scale(
+                                            camera.zoom,
                                           ),
+                                          visible:
+                                              camera.pixelOrigin & camera.size,
                                         ),
                                       ),
-                                      if (sun != null &&
-                                          widget.layers.contains(MapLayer.sun))
-                                        _marker(
-                                          size,
-                                          sun,
-                                          zoom,
-                                          'Sun',
-                                          Icons.wb_sunny_outlined,
-                                          const Color(0xFFFFD462),
-                                        ),
-                                      if (moon != null &&
-                                          widget.layers.contains(MapLayer.moon))
-                                        _marker(
-                                          size,
-                                          moon,
-                                          zoom,
-                                          'Moon',
-                                          Icons.nightlight_round,
-                                          const Color(0xFFDCE4FF),
-                                        ),
-                                      if (satellite != null)
-                                        _marker(
-                                          size,
-                                          satellite,
-                                          zoom,
-                                          widget.name ?? 'Satellite',
-                                          Icons.adjust,
-                                          Colors.white,
-                                          comment: widget.comment,
-                                        ),
-                                      if (observer != null)
-                                        _marker(
-                                          size,
-                                          observer,
-                                          zoom,
-                                          'Observer',
-                                          Icons.place,
-                                          const Color(0xFF79E5D5),
-                                        ),
-                                    ],
+                                    ),
+                                  ),
+                                );
+                              },
+                            ),
+                            MarkerLayer(
+                              markers: [
+                                if (sun != null &&
+                                    widget.layers.contains(MapLayer.sun))
+                                  _marker(
+                                    sun,
+                                    'Sun',
+                                    Icons.wb_sunny_outlined,
+                                    const Color(0xFFFFD462),
+                                  ),
+                                if (moon != null &&
+                                    widget.layers.contains(MapLayer.moon))
+                                  _marker(
+                                    moon,
+                                    'Moon',
+                                    Icons.nightlight_round,
+                                    const Color(0xFFDCE4FF),
+                                  ),
+                                if (satellite != null)
+                                  _marker(
+                                    satellite,
+                                    widget.name ?? 'Satellite',
+                                    Icons.adjust,
+                                    Colors.white,
+                                    comment: widget.comment,
+                                  ),
+                                if (observer != null)
+                                  _marker(
+                                    observer,
+                                    'Observer',
+                                    Icons.place,
+                                    const Color(0xFF79E5D5),
+                                  ),
+                              ],
+                            ),
+                            Positioned(
+                              right: 5,
+                              top: 5,
+                              child: Builder(
+                                builder: (context) {
+                                  final camera = MapCamera.of(context);
+                                  // Keep the centering controls useful from the world view.
+                                  final centeredZoom = math.max(
+                                    camera.zoom,
+                                    overview + math.log(2.5) / math.ln2,
+                                  );
+                                  return WorldMapControls(
+                                    scale: math
+                                        .pow(2, camera.zoom - overview)
+                                        .toDouble(),
+                                    onZoomIn: () => _map.move(
+                                      camera.center,
+                                      math.min(maximum, camera.zoom + .678),
+                                    ),
+                                    onZoomOut: () => _map.move(
+                                      camera.center,
+                                      math.max(overview, camera.zoom - .678),
+                                    ),
+                                    onCenter: satellite == null
+                                        ? null
+                                        : () => _map.move(
+                                            _latLng(satellite),
+                                            centeredZoom,
+                                          ),
+                                    onCenterObserver: observer == null
+                                        ? null
+                                        : () => _map.move(
+                                            _latLng(observer),
+                                            centeredZoom,
+                                          ),
+                                    onReset: () =>
+                                        _map.move(const LatLng(0, 0), overview),
                                   );
                                 },
                               ),
-                            ],
-                          ),
-                        ),
-                      ),
+                            ),
+                          ],
+                        );
+                      },
                     ),
-                    Positioned(
-                      right: 5,
-                      top: 5,
-                      child: ValueListenableBuilder<Matrix4>(
-                        valueListenable: _viewport,
-                        builder: (context, matrix, _) => _MapControls(
-                          scale: matrix.getMaxScaleOnAxis(),
-                          onZoomIn: () => _zoom(size, 1.6),
-                          onZoomOut: () => _zoom(size, 1 / 1.6),
-                          onCenter: satellite == null
-                              ? null
-                              : () => _place(
-                                  size,
-                                  matrix.getMaxScaleOnAxis().clamp(2.5, 12.0),
-                                  projectWorld(satellite, size),
+                  Positioned(
+                    left: 5,
+                    bottom: 5,
+                    right: 5,
+                    child: Wrap(
+                      alignment: WrapAlignment.spaceBetween,
+                      spacing: 5,
+                      runSpacing: 3,
+                      children: [
+                        if (satellite != null && widget.comment != null)
+                          SatelliteTooltip(
+                            comment: widget.comment,
+                            child: _MapLabel(location),
+                          )
+                        else
+                          IgnorePointer(child: _MapLabel(location)),
+                        Wrap(
+                          spacing: 3,
+                          runSpacing: 3,
+                          children: [
+                            const IgnorePointer(
+                              child: _MapLabel('geoBoundaries · CC BY 4.0'),
+                            ),
+                            if (bundled)
+                              if (terrain)
+                                const IgnorePointer(
+                                  child: _MapLabel(
+                                    'Terrain and labels: Natural Earth',
+                                  ),
+                                )
+                              else
+                                const IgnorePointer(
+                                  child: _MapLabel('Labels: Natural Earth'),
+                                )
+                            else
+                              Semantics(
+                                link: true,
+                                child: InkWell(
+                                  onTap: () => launchUrl(
+                                    Uri.https(
+                                      'www.openstreetmap.org',
+                                      '/copyright',
+                                    ),
+                                    mode: LaunchMode.externalApplication,
+                                  ),
+                                  child: const _MapLabel(
+                                    '© OpenStreetMap contributors',
+                                    underline: true,
+                                  ),
                                 ),
-                          onCenterObserver: observer == null
-                              ? null
-                              : () => _place(
-                                  size,
-                                  matrix.getMaxScaleOnAxis().clamp(2.5, 12.0),
-                                  projectWorld(observer, size),
+                              ),
+                            if (showCityLights)
+                              Semantics(
+                                link: true,
+                                child: InkWell(
+                                  onTap: () => launchUrl(
+                                    Uri.https(
+                                      'science.nasa.gov',
+                                      '/earth/earth-observatory/earth-at-night/maps/',
+                                    ),
+                                    mode: LaunchMode.externalApplication,
+                                  ),
+                                  child: const _MapLabel(
+                                    'NASA Black Marble 2016',
+                                    underline: true,
+                                  ),
                                 ),
-                          onReset: () => _viewport.value = Matrix4.identity(),
+                              ),
+                          ],
                         ),
-                      ),
+                      ],
                     ),
-                    Positioned(
-                      left: 5,
-                      bottom: 5,
-                      right: 5,
-                      child: Wrap(
-                        alignment: WrapAlignment.spaceBetween,
-                        spacing: 5,
-                        runSpacing: 3,
-                        children: [
-                          if (satellite != null && widget.comment != null)
-                            Tooltip(
-                              message: widget.comment!,
-                              child: _MapLabel(location),
-                            )
-                          else
-                            IgnorePointer(child: _MapLabel(location)),
-                          const IgnorePointer(
-                            child: _MapLabel('geoBoundaries · CC BY 4.0'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ],
-                );
-              },
-            ),
-          ),
-        ),
-      ],
-    );
-  }
-
-  Widget _marker(
-    Size size,
-    WorldPoint point,
-    double zoom,
-    String name,
-    IconData icon,
-    Color color, {
-    String? comment,
-  }) {
-    final offset = projectWorld(point, size);
-    final diameter = 19 / zoom;
-    return Positioned(
-      left: (offset.dx - diameter / 2).clamp(
-        0.0,
-        (size.width - diameter).clamp(0.0, double.infinity),
-      ),
-      top: (offset.dy - diameter / 2).clamp(
-        0.0,
-        (size.height - diameter).clamp(0.0, double.infinity),
-      ),
-      child: Tooltip(
-        message:
-            '$name · ${_coordinates(point)}${comment == null ? '' : '\n$comment'}',
-        child: Icon(
-          icon,
-          color: color,
-          size: diameter,
-          shadows: const [Shadow(color: Colors.black, blurRadius: 5)],
-        ),
-      ),
-    );
-  }
-}
-
-String _coordinates(WorldPoint point) =>
-    '${point.lat.abs().toStringAsFixed(2)}° ${point.lat < 0 ? 'S' : 'N'}, '
-    '${point.lon.abs().toStringAsFixed(2)}° ${point.lon < 0 ? 'W' : 'E'}';
-
-class _MapControls extends StatelessWidget {
-  const _MapControls({
-    required this.onZoomIn,
-    required this.onZoomOut,
-    required this.scale,
-    this.onCenter,
-    this.onCenterObserver,
-    required this.onReset,
-  });
-
-  final VoidCallback onZoomIn;
-  final VoidCallback onZoomOut;
-  final double scale;
-  final VoidCallback? onCenter;
-  final VoidCallback? onCenterObserver;
-  final VoidCallback onReset;
-
-  @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(
-      color: const Color(0xE0101820),
-      borderRadius: BorderRadius.circular(4),
-    ),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 6, right: 2),
-          child: Tooltip(
-            message: 'Scroll to zoom · Drag to pan when zoomed',
-            child: Text(
-              '${(scale * 100).round()}%',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
+                  ),
+                ],
               ),
             ),
           ),
         ),
-        for (final (icon, label, action) in [
-          (Icons.remove, 'Zoom out', scale > 1.001 ? onZoomOut : null),
-          (Icons.add, 'Zoom in', scale < 11.999 ? onZoomIn : null),
-          (Icons.my_location, 'Center on satellite', onCenter),
-          (Icons.place, 'Center on observer', onCenterObserver),
-          (Icons.public, 'Reset world map', onReset),
-        ])
-          IconButton(
-            constraints: const BoxConstraints.tightFor(width: 30, height: 29),
-            padding: EdgeInsets.zero,
-            iconSize: 16,
-            color: Colors.white,
-            tooltip: label,
-            onPressed: action,
-            icon: Icon(icon),
-          ),
       ],
+    );
+  }
+
+  Marker _marker(
+    WorldPoint point,
+    String name,
+    IconData icon,
+    Color color, {
+    AmsatCatalogComment? comment,
+  }) => Marker(
+    point: _latLng(point),
+    width: 19,
+    height: 19,
+    child: WorldPositionIcon(
+      point: point,
+      name: name,
+      icon: icon,
+      color: color,
+      comment: comment,
     ),
   );
 }
 
+class _MapMenuLabel extends StatelessWidget {
+  const _MapMenuLabel(this.label);
+  final String label;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+    child: Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [Text(label), const Icon(Icons.arrow_drop_down, size: 18)],
+    ),
+  );
+}
+
+class _OpenStreetMapTiles extends StatefulWidget {
+  const _OpenStreetMapTiles();
+
+  @override
+  State<_OpenStreetMapTiles> createState() => _OpenStreetMapTilesState();
+}
+
+class _OpenStreetMapTilesState extends State<_OpenStreetMapTiles> {
+  final _tiles = NetworkTileProvider(
+    headers: {
+      'User-Agent':
+          'SatelliteStation/0.3 (+https://github.com/toddinpal/satellite-station)',
+    },
+    silenceExceptions: true,
+    attemptDecodeOfHttpErrorResponses: false,
+  );
+
+  @override
+  Widget build(BuildContext context) => TileLayer(
+    urlTemplate: _tileUrl,
+    userAgentPackageName: 'net.satellitestation.satellite_station',
+    tileProvider: _tiles,
+    panBuffer: 0,
+    tileDisplay: const TileDisplay.instantaneous(),
+  );
+}
+
+LatLng _latLng(WorldPoint point) =>
+    LatLng(point.lat.clamp(-mercatorLimit, mercatorLimit), point.lon);
+
 class _MapLabel extends StatelessWidget {
-  const _MapLabel(this.text);
+  const _MapLabel(this.text, {this.underline = false});
   final String text;
+  final bool underline;
 
   @override
   Widget build(BuildContext context) => DecoratedBox(
@@ -409,7 +510,11 @@ class _MapLabel extends StatelessWidget {
       padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 2),
       child: Text(
         text,
-        style: const TextStyle(color: Colors.white, fontSize: 10),
+        style: TextStyle(
+          color: Colors.white,
+          fontSize: 10,
+          decoration: underline ? TextDecoration.underline : null,
+        ),
       ),
     ),
   );

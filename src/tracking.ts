@@ -58,6 +58,7 @@ export function trackAt(profile: TrackingProfile, timeMs: number) {
   const rangeRateKmS = lookAt(profile, timeMs + 500).rangeSat - lookAt(profile, timeMs - 500).rangeSat;
   return {
     ...pointingDegrees(look),
+    rangeKm: look.rangeSat,
     rangeRateKmS,
     satelliteLatitudeDeg: radiansToDegrees(subpoint.latitude),
     satelliteLongitudeDeg: radiansToDegrees(subpoint.longitude),

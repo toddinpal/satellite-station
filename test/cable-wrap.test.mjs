@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { restartCheckingCablePosition } from "../dist/cable-state.js";
 import { CableWrapGuard } from "../dist/cable-wrap.js";
 
 const limits = {
@@ -7,6 +8,24 @@ const limits = {
 };
 const bounds = { neutralAzimuthDeg: 0, counterclockwiseDeg: 180, clockwiseDeg: 180 };
 const pos = (azimuthDeg, elevationDeg = 20) => ({ azimuthDeg, elevationDeg });
+
+test("a rotator restart with unavailable position feedback leaves the cable reference unverified", async () => {
+  const checkpoint = { version: 1, configuration: "", ...pos(330), cableOffsetDeg: -30, recordedAt: 0 };
+  for (const unavailableRead of [1, 2]) {
+    let reads = 0;
+    let restarted = false;
+    const result = await restartCheckingCablePosition(checkpoint, async () => {
+      if (++reads === unavailableRead) throw new Error("No rotator response");
+      return pos(330);
+    }, async () => {
+      assert.equal(reads, 1);
+      restarted = true;
+      return "restarted";
+    });
+    assert.equal(restarted, true);
+    assert.deepEqual(result, { status: "restarted" });
+  }
+});
 
 test("cable tracking follows a full north-crossing pass and can reverse across north", () => {
   const guard = new CableWrapGuard(bounds, limits);

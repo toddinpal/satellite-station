@@ -2,9 +2,12 @@
 
 Satellite Station predicts amateur satellite passes and shows live azimuth, elevation, and Doppler-corrected frequencies. The Flutter desktop app includes sky and world maps, AMSAT status reports, and optional radio and rotator control through Hamlib. The TypeScript tracking engine also runs as a standalone CLI.
 
+[User manual](docs/user-manual.md)
+
 ## Get started
 
 - **Windows x64**. Get the portable ZIP from the repository's Releases page, extract it, and open `Start Satellite Station.cmd`. Set your Maidenhead grid square or coordinates in **Settings → Observer**. The ZIP includes Node.js. Install Hamlib separately for radio or rotator control.
+- **Linux x64 and macOS**. Extract the desktop archive and use the included **Start Satellite Station** launcher. The macOS ZIP is built for the architecture in its filename.
 - **Build from source**. Use Node.js 22 or newer and a Flutter SDK that includes Dart 3.12 or newer. Follow the [desktop build instructions](desktop/README.md#build-from-source) or the CLI examples below.
 - **Android**. See the [local-network gateway setup](mobile/README.md) for remote control and receive audio.
 

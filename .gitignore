@@ -3,8 +3,10 @@ dist/
 .orbit-cache/
 /.mobile-gateway/
 /station.json
+/AGENTS.local.md
 /*.cable-state.json
 /desktop-app/
+/release-output/
 /desktop/bin/cache/
 /desktop/assets/world-map.jpg
 /hamlib/

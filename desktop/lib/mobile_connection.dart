@@ -45,6 +45,18 @@ class StationPairing {
   final String token;
   final String fingerprint;
 
+  String encode() {
+    final data = utf8.encode(
+      jsonEncode({
+        'host': host,
+        'port': port,
+        'token': token,
+        'fingerprint': fingerprint,
+      }),
+    );
+    return 'ss1.${base64Url.encode(data).replaceAll('=', '')}';
+  }
+
   static bool _isPrivate(InternetAddress address) {
     final octets = address.rawAddress;
     return address.address == '127.0.0.1' ||
@@ -111,6 +123,7 @@ class MobileStationConnection implements StationConnection {
   @override
   Stream<StationMessage> get events => _events.stream;
   bool get connected => _session != null;
+  bool get connectionLost => _reportedLoss;
   String? get session => _session;
 
   @override
@@ -152,6 +165,26 @@ class MobileStationConnection implements StationConnection {
 
   @override
   void send(StationMessage message) => unawaited(_send(message));
+
+  Future<void> requestControl(String action, {int? passId}) async {
+    final session = _session;
+    if (session == null || _closed) {
+      throw const HttpException('Reconnect to the station first.');
+    }
+    final request = await pairing.request(
+      _client,
+      'POST',
+      '/station/control',
+      session: session,
+    );
+    request.headers.contentType = ContentType.json;
+    request.write(jsonEncode({'action': action, 'passId': ?passId}));
+    final response = await request.close().timeout(const Duration(seconds: 7));
+    if (response.statusCode != HttpStatus.noContent) {
+      throw HttpException(await stationResponseError(response));
+    }
+    await response.drain<void>();
+  }
 
   Future<void> _send(StationMessage message) async {
     final session = _session;

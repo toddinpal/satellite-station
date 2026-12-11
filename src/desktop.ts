@@ -6,18 +6,20 @@ import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { monitorAmsatStatus } from "./amsat-status.js";
 import { monitorAmsatComments } from "./amsat-comments.js";
-import { clearCablePosition, matchesCablePosition, readCablePosition, writeCablePosition, type SavedCablePosition } from "./cable-state.js";
+import { clearCablePosition, matchesCablePosition, readCablePosition, restartCheckingCablePosition, writeCablePosition, type SavedCablePosition } from "./cable-state.js";
 import { CableWrapGuard } from "./cable-wrap.js";
-import { FT817_TX_UPDATE_SECONDS, HamlibReceiver, HamlibRotator, HamlibTransportError, ft817OtherVfo, receiveVfos, splitOtherVfo, type Pointing } from "./hamlib.js";
+import { FT817_TX_UPDATE_SECONDS, HamlibReceiver, HamlibRotator, HamlibTransportError, ft817OtherVfo, receiveVfos, splitOtherVfo, type HamlibEndpoint, type Pointing } from "./hamlib.js";
 import { trackLivePass } from "./live.js";
-import { assertFreshEpoch, catalogTargets, OrbitSource, type OrbitProvider } from "./orbits.js";
+import { assertFreshEpoch, catalogTargets, isNoaaSatellite, MergedOrbitSource, ORBIT_RETRY_REFRESH_MS, OrbitSource,
+  type CatalogTiming, type LiveElements, type OrbitProvider } from "./orbits.js";
 import { needsMove, planPointing } from "./pointing.js";
 import { numberInRange, parseNoradId, parseUtc, readProfile, type TargetProfile, type TrackingProfile } from "./profile.js";
 import { acquisitionTime, findPass, groundTrack, lookAt, pointingDegrees, trackAt, type Pass } from "./tracking.js";
-import { endpoint, loadStationSettings, saveStationSettings, stationLocation } from "./station-settings.js";
-import { hamlibChoices, startHamlibDaemon } from "./hamlib-daemons.js";
+import { endpoint, isLoopback, loadStationSettings, saveStationSettings, stationLocation } from "./station-settings.js";
+import { hamlibChoices, HamlibStartupError, probeHamlibPort, restartHamlibDaemon, startHamlibDaemon } from "./hamlib-daemons.js";
 import { home, isCompassHome, returnRotatorHome, rotatorIsHome } from "./rotator-home.js";
 import { mapAstronomy } from "./map-astronomy.js";
+import { desktopGateway, runDesktopGateway } from "./desktop-gateway.js";
 
 type Message = Record<string, unknown>;
 let outputAvailable = true;
@@ -26,6 +28,7 @@ function emit(event: Message) {
 }
 const iso = (time: number) => new Date(time).toISOString();
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+const elementReadout = (elements: LiveElements) => ({ source: elements.source, epoch: iso(elements.epochMs) });
 
 const groups = [
   { id: "all", name: "All amateur" },
@@ -39,10 +42,10 @@ const fmSatellites = new Set([25544, 27607, 61781, 43017, 67291, 40908, 43678, 1
 const linearSatellites = new Set([44909, 43803, 7530, 39444, 24278]);
 function inGroup(group: GroupId, satellite: { noradId: number; name: string }) {
   switch (group) {
-    case "all": return !/^NOAA\b/i.test(satellite.name);
+    case "all": return !isNoaaSatellite(satellite);
     case "fm": return fmSatellites.has(satellite.noradId) || /\bFM\b/i.test(satellite.name);
     case "linear": return linearSatellites.has(satellite.noradId) || /\blinear\b/i.test(satellite.name);
-    case "noaa": return /^NOAA\b/i.test(satellite.name);
+    case "noaa": return isNoaaSatellite(satellite);
   }
 }
 
@@ -52,19 +55,24 @@ function selectGroup(value: unknown): GroupId {
   return selected.id;
 }
 
-function orbitSource(value: unknown, group: GroupId) {
-  const provider = value ?? "amsat";
-  if (provider !== "amsat" && provider !== "celestrak") throw new Error("Invalid orbit source.");
-  const noaa = group === "noaa";
-  return new OrbitSource(new URL("../.orbit-cache/", import.meta.url), undefined,
-    noaa ? "celestrak" : provider as OrbitProvider, undefined, noaa ? "noaa" : "amateur");
+function emitOrbitStatus(provider: string, timing?: CatalogTiming) {
+  emit({ type: "orbitStatus", provider,
+    downloadedAt: timing && iso(timing.downloadedAtMs),
+    refreshAt: timing && iso(timing.refreshAtMs) });
 }
 
 async function main() {
   const stationFile = process.argv[2] ?? "station.json";
   const desktopApp = process.argv.includes("--start-hamlib");
+  const gatewayEngine = process.argv.includes("--gateway-engine");
+  if (desktopApp && !gatewayEngine && basename(stationFile).toLowerCase() === "station.json") {
+    const config = await desktopGateway();
+    if (config) return runDesktopGateway(config);
+  }
   const initial = await loadStationSettings(stationFile);
   let station = initial.profile;
+  let orbitPreferences = initial.settings.preferences;
+  let homeAfterPass = initial.settings.preferences.homeAfterPass;
   if (basename(stationFile).toLowerCase() === "station.json") {
     const lease = createServer((socket) => socket.destroy());
     lease.listen(4534, "127.0.0.1");
@@ -87,7 +95,11 @@ async function main() {
   let requestSingleTx: ((armed: boolean) => void) | undefined;
   let lookup: AbortController | undefined;
   let preview: AbortController | undefined;
+  let kepsRefresh: AbortController | undefined;
   let rotatorMonitor: AbortController | undefined;
+  let rotatorMonitorOptions: Message | undefined;
+  let rigMonitor: AbortController | undefined;
+  let radioReadback: AbortController | undefined;
   const amsatMonitor = new AbortController();
   let amsatStarted = false;
   let cable = station.rotator.cableWrap && new CableWrapGuard(station.rotator.cableWrap, station.rotator);
@@ -95,12 +107,71 @@ async function main() {
   let savedCable = desktopApp && cable ? await readCablePosition(cableStatePath) : undefined;
   let lastCableRead: { checkpoint: SavedCablePosition; generation: number } | undefined;
   const daemonStartup = new AbortController();
+  const daemonJobs = new Map<string, Promise<void>>();
   let savingSettings = false;
   let settingsWrite: Promise<unknown> = Promise.resolve();
   let mountGeneration = 0;
   let mountOwned = false;
+  let restartingRotator = false;
   let monitorAddress: unknown;
   let closing = false;
+
+  function orbitSource(value: unknown, group: GroupId) {
+    const selection = value === undefined ? orbitPreferences.orbitSources : Array.isArray(value) ? value : [value];
+    if (!selection.length || selection.length > 18) throw new Error("Select at least one configured Keplerian source.");
+    const providers = [...new Set(selection)].map((id) => {
+      if (id === "amsat" || id === "celestrak") return id as OrbitProvider;
+      const source = orbitPreferences.customOrbitSources.find((source) => source.id === id);
+      if (!source) throw new Error("Unknown Keplerian source. Select a configured catalog.");
+      return source;
+    });
+    const directory = new URL("../.orbit-cache/", import.meta.url);
+    const noaa = group === "noaa";
+    if (noaa && providers.length === 1 && providers[0] === "amsat") {
+      return new OrbitSource(directory, undefined, "celestrak", undefined, "noaa",
+        (timing) => emitOrbitStatus("SatNOGS", timing));
+    }
+    const sources = providers.map((provider) => new OrbitSource(directory, undefined, provider));
+    if (noaa) sources.unshift(new OrbitSource(directory, undefined, "celestrak", undefined, "noaa"));
+    if (sources.length === 1) {
+      const source = new OrbitSource(directory, undefined, providers[0], undefined, undefined,
+        (timing) => emitOrbitStatus(source.catalogProvider, timing));
+      return source;
+    }
+    const merged = new MergedOrbitSource(sources, (timing) => emitOrbitStatus(merged.catalogProvider, timing));
+    return merged;
+  }
+
+  function launchDaemon(daemon: "rigctld" | "rotctld", fromPhone = false, restart = false) {
+    const current = daemonJobs.get(daemon);
+    if (current) return current;
+    let address: string | undefined;
+    const start = (async () => {
+      const { settings: { preferences } } = await loadStationSettings(stationFile);
+      address = String(daemon === "rigctld" ? preferences.radioAddress : preferences.rotatorAddress);
+      const radio = endpoint(preferences.radioAddress, "Radio")!;
+      const rotator = endpoint(preferences.rotatorAddress, "Rotator")!;
+      if (isLoopback(radio.host) && isLoopback(rotator.host) && radio.port === rotator.port) {
+        throw new Error("Radio and rotator daemons need different ports.");
+      }
+      const saved = preferences[daemon];
+      const settings = fromPhone && daemon === "rigctld" ? { ...saved, catPtt: false } : saved;
+      const target = endpoint(address, daemon)!;
+      const replace = () => restartHamlibDaemon(daemon, settings, target, stationFile, daemonStartup.signal, fromPhone);
+      if (daemon === "rigctld") radioReadback?.abort();
+      const status = restart
+        ? await (daemon === "rotctld" ? restartRotator(address, target, replace) : replace())
+        : await startHamlibDaemon(daemon, settings, target, stationFile, daemonStartup.signal);
+      emit({ type: "hamlibStartup", daemon, status, address });
+    })().catch((error: unknown) => {
+      if (!daemonStartup.signal.aborted) {
+        emit({ type: "hamlibStartup", daemon, status: "error", address, message: errorText(error),
+          logPath: error instanceof HamlibStartupError ? error.logPath : undefined });
+      }
+    }).finally(() => { daemonJobs.delete(daemon); });
+    daemonJobs.set(daemon, start);
+    return start;
+  }
 
   function cableConfiguration(address: unknown) {
     return JSON.stringify({ address: endpoint(address, "Rotator"), limits: station.rotator });
@@ -129,6 +200,48 @@ async function main() {
       cableOffsetDeg, recordedAt: Date.now() } };
   }
 
+  async function restartRotator(
+    address: string, target: HamlibEndpoint, replace: () => Promise<"existing" | "started" | "restarted">,
+  ) {
+    const guard = cable;
+    if (!guard || !isLoopback(target.host) || monitorAddress !== address) return replace();
+    const configuration = cableConfiguration(address);
+    const checkpoint = guard.snapshot().cableOffsetDeg !== undefined &&
+      lastCableRead?.generation === mountGeneration && lastCableRead.checkpoint.configuration === configuration
+      ? lastCableRead.checkpoint : undefined;
+    const generation = ++mountGeneration;
+    restartingRotator = true;
+    rotatorMonitor?.abort();
+    pendingHome = undefined;
+    guard.invalidate();
+    lastCableRead = undefined;
+    try {
+      const { status, position } = await restartCheckingCablePosition(checkpoint, async () => {
+        const rotator = await HamlibRotator.connect(target, daemonStartup.signal);
+        try {
+          return await rotator.position();
+        } finally {
+          await rotator.shutdown();
+        }
+      }, replace);
+      if (position && checkpoint && !closing && cable === guard && generation === mountGeneration) {
+        try {
+          guard.restoreReference(position, checkpoint.cableOffsetDeg);
+          recordCablePosition(position);
+        } catch {
+          // A matching compass heading still has to fit the configured cable travel.
+        }
+      }
+      return status;
+    } finally {
+      restartingRotator = false;
+      if (!closing) {
+        emit({ type: "cableWrap", cableWrap: cable?.snapshot() });
+        if (rotatorMonitorOptions) void watchRotator(rotatorMonitorOptions);
+      }
+    }
+  }
+
   function trackingElevation(value: unknown, useRotator: boolean) {
     const elevation = numberInRange(value ?? 5, "Minimum elevation", 0, 89.9);
     if (!useRotator) return elevation;
@@ -154,11 +267,21 @@ async function main() {
     if (!address) throw new Error("Enter the rotator address in Station settings.");
     const requestId = options.requestId;
     let lastError: string | undefined;
+    async function readIdentity(target: HamlibEndpoint) {
+      const reader = await HamlibRotator.connect(target, signal);
+      try {
+        return await reader.readIdentity();
+      } finally {
+        await reader.shutdown();
+      }
+    }
     for (;;) {
       signal.throwIfAborted();
       let rotator: HamlibRotator | undefined;
       try {
         rotator = await HamlibRotator.connect(address, signal);
+        // A failed optional capabilities query must not interrupt the position socket.
+        const identity = options.includeModel === true ? await readIdentity(address).catch(() => undefined) : undefined;
         for (;;) {
           const generation = mountGeneration;
           const position = await rotator.position();
@@ -179,7 +302,7 @@ async function main() {
               signal.throwIfAborted();
             }
           }
-          emit({ type: "rotatorPosition", requestId, ...position, cableWrap: cable?.snapshot(),
+          emit({ type: "rotatorPosition", requestId, ...position, ...identity, cableWrap: cable?.snapshot(),
             atHome: rotatorIsHome(position, cable) || undefined,
             savedCable: !session && !homing && savedCable ? {
               azimuthDeg: savedCable.azimuthDeg, elevationDeg: savedCable.elevationDeg,
@@ -204,6 +327,23 @@ async function main() {
     }
   }
 
+  async function watchRotator(options: Message) {
+    rotatorMonitor?.abort();
+    rotatorMonitorOptions = options;
+    if (restartingRotator) return;
+    const controller = new AbortController();
+    rotatorMonitor = controller;
+    try {
+      await monitorRotator(options, controller.signal);
+    } catch (error) {
+      if (!controller.signal.aborted) {
+        emit({ type: "rotatorPosition", requestId: options.requestId, message: errorText(error) });
+      }
+    } finally {
+      if (rotatorMonitor === controller) rotatorMonitor = undefined;
+    }
+  }
+
   async function restoreCablePosition(options: Message) {
     if (options.accept === false) {
       await discardCableCheckpoint();
@@ -212,6 +352,7 @@ async function main() {
     const guard = cable;
     const checkpoint = savedCable;
     if (options.accept !== true || !guard || !checkpoint || session || homing || closing || savingSettings ||
+        daemonJobs.has("rotctld") ||
         monitorAddress !== options.rotator || checkpoint.configuration !== cableConfiguration(monitorAddress)) {
       throw new Error("The saved cable position is no longer available. Confirm the cable position manually.");
     }
@@ -235,7 +376,8 @@ async function main() {
   }
 
   async function calibrateCable(options: Message) {
-    if (!cable || !monitorAddress || monitorAddress !== options.rotator || session || homing) {
+    if (!cable || !monitorAddress || monitorAddress !== options.rotator || session || homing ||
+        daemonJobs.has("rotctld")) {
       throw new Error("Cable reference can only be confirmed with the rotator connected and no pass running.");
     }
     const address = endpoint(options.rotator, "Rotator");
@@ -261,10 +403,13 @@ async function main() {
     }
   }
 
-  async function homeRotator(options: Message) {
-    if (session || homing || savingSettings) throw new Error("Stop the current station operation before returning home.");
-    const address = endpoint(monitorAddress, "Rotator");
-    if (!address || !rotatorMonitor) throw new Error("Connect the rotator before returning home.");
+  async function homeRotator(options: Message, afterPass?: { address: HamlibEndpoint; signal: AbortSignal }) {
+    if (!afterPass && daemonJobs.size) throw new Error("Wait for Hamlib setup to finish.");
+    if ((session && !afterPass) || homing || savingSettings) {
+      throw new Error("Stop the current station operation before returning home.");
+    }
+    const address = afterPass?.address ?? endpoint(monitorAddress, "Rotator");
+    if (!address || (!afterPass && !rotatorMonitor)) throw new Error("Connect the rotator before returning home.");
     const proposed = pendingHome;
     pendingHome = undefined;
     const confirming = options.recoveryId !== undefined;
@@ -273,6 +418,7 @@ async function main() {
       throw new Error("The cable position check expired. Select Return Home to check again.");
     }
     const controller = new AbortController();
+    const signal = afterPass ? AbortSignal.any([afterPass.signal, controller.signal]) : controller.signal;
     homing = controller;
     mountOwned = true;
     mountGeneration += 1;
@@ -281,12 +427,15 @@ async function main() {
     let message: string | undefined;
     let recovery: Message | undefined;
     try {
+      signal.throwIfAborted();
       await discardCableCheckpoint();
+      signal.throwIfAborted();
       mount = await HamlibRotator.connect(address);
-      controller.signal.throwIfAborted();
+      signal.throwIfAborted();
       if (cable && cable.snapshot().cableOffsetDeg === undefined) {
+        if (afterPass) throw new Error("Return Home skipped. Confirm the antenna’s cable position first.");
         const measured = await mount.position();
-        controller.signal.throwIfAborted();
+        signal.throwIfAborted();
         if (confirming) {
           if (measured.azimuthDeg !== proposed!.position.azimuthDeg ||
               measured.elevationDeg !== proposed!.position.elevationDeg) {
@@ -301,14 +450,15 @@ async function main() {
           recovery = { id, position: measured, neutralAzimuthDeg: cable.wrap.neutralAzimuthDeg, routes };
         }
       }
-      if (!recovery) position = await returnRotatorHome(mount, station.rotator, cable, controller.signal);
+      if (!recovery) position = await returnRotatorHome(mount, station.rotator, cable, signal);
     } catch (error) {
-      message = controller.signal.aborted ? "Return Home stopped." : errorText(error);
+      message = signal.aborted ? "Return Home stopped." : errorText(error);
     } finally {
       try {
         await mount?.shutdown();
       } catch (error) {
         message = `Could not confirm the rotator stop. ${errorText(error)}`;
+        if (gatewayEngine) emit({ type: "hardwareCleanupFailed", message });
       }
       if ((!position && !recovery) || message) cable?.invalidate();
       mountGeneration += 1;
@@ -372,7 +522,7 @@ async function main() {
         }
         emit({ type: "preview", requestId: options.requestId, at: iso(now), ...sample,
           groundTrack: groundTrack(profile.orbit, now), ...mapAstronomy(now),
-          pass: times,
+          pass: times, elements: elementReadout(elements),
           rxDopplerHz: sample.rxHz === undefined || target === undefined ? undefined : sample.rxHz - target.downlinkHz });
         await delay(1000, undefined, { signal });
       } while (Date.now() < elements.refreshAtMs);
@@ -380,12 +530,13 @@ async function main() {
   }
 
   async function live(options: Message, signal: AbortSignal) {
+    const desktopPass = desktopApp && options.gatewayOrigin !== "phone";
     const noradId = parseNoradId(options.noradId);
     const rigAddress = endpoint(options.rig, "Radio");
     const mountAddress = endpoint(options.rotator, "Rotator");
     const vfo = receiveVfos.find((name) => name === options.vfo);
     const splitCat = options.splitCat === true;
-    const singleCat = desktopApp && options.singleCat === true;
+    const singleCat = desktopPass && options.singleCat === true;
     if (splitCat && singleCat) throw new Error("Choose one CAT mode.");
     const txInterval = splitCat
       ? numberInRange(options.txUpdateIntervalSeconds ?? FT817_TX_UPDATE_SECONDS, "Split CAT TX interval", 5, 120)
@@ -412,22 +563,32 @@ async function main() {
     const notBeforeMs = options.startsAt === undefined ? undefined : parseUtc(String(options.startsAt));
     const source = orbitSource(options.source, selectGroup(options.group));
     let radio: HamlibReceiver | undefined;
+    let pausedSplit: HamlibReceiver | undefined;
     let radioStarted = false;
     let radioModesReady = false;
     let nextRadioRetry = Infinity;
-    const receiveReconnect = desktopApp && !splitCat && !singleCat;
+    const receiveReconnect = desktopPass && !splitCat && !singleCat;
     let singleState: Awaited<ReturnType<HamlibReceiver["tuneFt817Single"]>> | undefined;
     let mount: HamlibRotator | undefined;
     let route: ReturnType<typeof planPointing> | undefined;
     let lastPoint: Pointing | undefined;
+    let splitRetryNotice: number | undefined;
     const deviceNotices: string[] = [];
-    function noteDevice(message: string) {
-      deviceNotices.push(message);
-      emit({ type: "notice", message: deviceNotices.join("\n") });
+    const rotatorNotices: string[] = [];
+    function noteDevice(message: string, device?: "rotator") {
+      const notices = device === "rotator" ? rotatorNotices : deviceNotices;
+      notices.push(message);
+      emit({ type: "notice", device, message: notices.join("\n") });
     }
 
     async function connectRadio() {
       if (!rigAddress || !vfo || target.downlinkHz === undefined) return;
+      if (pausedSplit) {
+        const resumed = pausedSplit;
+        await resumed.reconnectSplit(rigAddress);
+        pausedSplit = undefined;
+        return resumed;
+      }
       const connected = await HamlibReceiver.connect(
         rigAddress.host, rigAddress.port, vfo, splitCat || singleCat ? undefined : signal,
       );
@@ -443,7 +604,8 @@ async function main() {
     }
 
     function retryRadio(error: unknown) {
-      if (!receiveReconnect || signal.aborted || !(error instanceof HamlibTransportError)) {
+      if (!(receiveReconnect || (desktopPass && (radio?.canResumeSplit || pausedSplit))) ||
+          signal.aborted || !(error instanceof HamlibTransportError)) {
         nextRadioRetry = Infinity;
         return false;
       }
@@ -452,15 +614,19 @@ async function main() {
     }
 
     async function stopRadio() {
-      const current = radio;
+      const current = radio ?? pausedSplit;
+      const restoreConnection = !!pausedSplit;
       radio = undefined;
+      pausedSplit = undefined;
       radioModesReady = false;
       requestSingleTx = undefined;
       try {
+        if (restoreConnection && rigAddress) await current?.reconnectSplit(rigAddress);
         if (splitCat) await current?.restoreSplit();
         if (singleCat) await current?.restoreFt817Single();
       } catch (error) {
         noteDevice(`Check the radio's split and VFO settings. ${errorText(error)}`);
+        if (gatewayEngine) emit({ type: "hardwareCleanupFailed", message: `Could not confirm radio cleanup. ${errorText(error)}` });
       } finally {
         current?.close();
       }
@@ -483,7 +649,10 @@ async function main() {
         try {
           radio = await connectRadio();
         } catch (error) {
-          if (!retryRadio(error)) throw error;
+          if (!retryRadio(error)) {
+            pausedSplit = undefined;
+            throw error;
+          }
           return;
         }
       }
@@ -498,7 +667,14 @@ async function main() {
         if (!radioModesReady) return false;
       }
       if (splitCat && track.txHz !== undefined) {
-        return radio.tuneSplit(track.rxHz, track.txHz, target.downlinkMode, target.uplinkMode, signal);
+        const tuned = await radio.tuneSplit(track.rxHz, track.txHz, target.downlinkMode, target.uplinkMode, signal);
+        if (tuned && nextRadioRetry !== Infinity) {
+          nextRadioRetry = Infinity;
+          if (splitRetryNotice !== undefined) deviceNotices.splice(splitRetryNotice, 1);
+          splitRetryNotice = undefined;
+          noteDevice("Split CAT reconnected.");
+        }
+        return tuned;
       }
       const tuned = await radio.tune(track.rxHz);
       if (needsPassMode) await radio.setFt991ReceiveMode(target.downlinkMode, signal);
@@ -516,9 +692,18 @@ async function main() {
         const wasWaiting = nextRadioRetry !== Infinity;
         const retry = retryRadio(error);
         if (!signal.aborted && (!retry || !wasWaiting)) {
+          if (splitCat && retry && !wasWaiting) splitRetryNotice = deviceNotices.length;
           noteDevice(`${radioLabel} stopped: ${errorText(error)}${retry ? " Retrying during the pass." : ""}`);
         }
-        await stopRadio();
+        if (retry && splitCat && (radio?.canResumeSplit || pausedSplit)) {
+          if (radio) {
+            radio.close();
+            pausedSplit = radio;
+            radio = undefined;
+          }
+        } else {
+          await stopRadio();
+        }
       }
     }
 
@@ -532,6 +717,8 @@ async function main() {
           ? singleState === "receive" ? radio?.singleFrequency : undefined
           : radio && radioModesReady ? track.rxHz : undefined,
         catTx: singleTx ? radio?.singleFrequency : programmed?.txHz,
+        catVfo: radio ? vfo : undefined,
+        catTxVfo: splitCat && programmed && vfo ? splitOtherVfo(vfo) : singleTx ? vfo : undefined,
         singleCatState: !beforeAos && singleCat && radio ? singleState : undefined,
         catPaused: splitCat && !!radio && catResult === false });
     }
@@ -552,17 +739,20 @@ async function main() {
               await check.shutdown();
             }
           }
-          noteDevice("Rotator stop acknowledged.");
+          noteDevice("Rotator stop acknowledged.", "rotator");
         }
       } catch (error) {
         cable?.invalidate();
         emit({ type: "error", operation: "stop", message: `Could not confirm rotator stop. ${errorText(error)}` });
+        if (gatewayEngine) emit({ type: "hardwareCleanupFailed", message: `Could not confirm rotator stop. ${errorText(error)}` });
+        return false;
       } finally {
         if (current && cable) {
           mountGeneration += 1;
           mountOwned = false;
         }
       }
+      return true;
     }
 
     async function refreshCablePosition() {
@@ -653,6 +843,8 @@ async function main() {
     if (rigAddress && target.downlinkHz === undefined) {
       noteDevice("Receive CAT unavailable: enter a downlink frequency before starting the pass.");
     }
+    let knownLos = false;
+    let returnHome = false;
     try {
       let orbit: TrackingProfile["orbit"];
       await trackLivePass({
@@ -670,7 +862,8 @@ async function main() {
             name: saved?.name ?? elements.name,
             startsAt: iso(pass.startMs),
             endsAt: iso(pass.endMs),
-            pass: passTimes({ observer: station.observer, orbit: elements.orbit }, pass, minimumElevation),
+            pass: { ...passTimes({ observer: station.observer, orbit: elements.orbit }, pass, minimumElevation),
+              elements: elementReadout(elements) },
             epoch: iso(elements.epochMs),
           });
         },
@@ -685,11 +878,12 @@ async function main() {
           try {
             await openMount(pass, profile);
           } catch (error) {
-            if (!signal.aborted) noteDevice(`Rotator unavailable: ${errorText(error)}`);
+            if (!signal.aborted) noteDevice(`Rotator unavailable: ${errorText(error)}`, "rotator");
             await stopMount();
           }
         } : undefined,
         async begin(pass, profile) {
+          knownLos = !pass.endsAtSearchLimit;
           orbit = profile.orbit;
           preview?.abort();
           const [, mountResult] = await Promise.allSettled([
@@ -702,7 +896,7 @@ async function main() {
             requestSingleTx = (armed) => connected.requestFt817SingleTx(armed);
           }
           if (mountResult.status === "rejected") {
-            noteDevice(`Rotator unavailable: ${errorText(mountResult.reason)}`);
+            noteDevice(`Rotator unavailable: ${errorText(mountResult.reason)}`, "rotator");
             await stopMount();
           }
           emit({ type: "phase", phase: "tracking", radio: !!radio, rotator: !!mount });
@@ -714,14 +908,24 @@ async function main() {
           ]);
           if (rigResult.status === "rejected") throw rigResult.reason;
           if (mountResult.status === "rejected") {
-            if (!signal.aborted) noteDevice(`Rotator stopped following: ${errorText(mountResult.reason)}`);
+            if (!signal.aborted) noteDevice(`Rotator stopped following: ${errorText(mountResult.reason)}`, "rotator");
             await stopMount();
           }
           emitSample(time, track, orbit, rigResult.value);
         },
       });
+      returnHome = desktopPass && homeAfterPass && knownLos && !!mount;
     } finally {
-      await Promise.all([stopRadio(), stopMount()]);
+      const [, stopped] = await Promise.all([stopRadio(), stopMount()]);
+      returnHome &&= stopped;
+    }
+    if (returnHome && mountAddress && !signal.aborted && !closing) {
+      if (cable && cable.snapshot().cableOffsetDeg === undefined) {
+        noteDevice("Return Home skipped. Confirm the antenna’s cable position first.", "rotator");
+        return;
+      }
+      emit({ type: "rotatorHoming" });
+      await homeRotator({}, { address: mountAddress, signal });
     }
   }
 
@@ -729,25 +933,40 @@ async function main() {
     let operation: unknown;
     let group: GroupId | undefined;
     let requestId: unknown;
+    let brokerRequest: unknown;
     try {
       const options = JSON.parse(line) as Message;
+      brokerRequest = options.brokerRequest;
       operation = options.command;
       if (closing) return;
       if (operation === "hamlibChoices" && desktopApp) {
         emit({ type: "hamlibChoices", ...await hamlibChoices(stationFile) });
         return;
       }
+      if ((operation === "startHamlib" || operation === "restartHamlib") && desktopApp) {
+        const daemon = options.daemon;
+        if (daemon !== "rigctld" && daemon !== "rotctld") throw new Error("Unknown Hamlib daemon.");
+        if (session || homing || savingSettings) {
+          emit({ type: "hamlibStartup", daemon, status: "error",
+            message: "Wait for the current station operation to finish." });
+          return;
+        }
+        await launchDaemon(daemon, options.gatewayOrigin === "phone", operation === "restartHamlib");
+        return;
+      }
       if (operation === "testHamlib" && desktopApp) {
-        if (session) throw new Error("Stop the pass before testing a daemon.");
         const daemon = options.daemon;
         if (daemon !== "rigctld" && daemon !== "rotctld") throw new Error("Unknown Hamlib daemon.");
         try {
+          if (session || homing) throw new Error("Wait for tracking or homing to finish before testing a daemon.");
           const address = endpoint(options.address, daemon);
           if (!address) throw new Error("Enter the daemon address.");
+          const expectedModel = options.model === undefined ? undefined :
+            numberInRange(options.model, "Hamlib model ID", 2, 999_999);
           if (daemon === "rigctld") {
             const connected = await HamlibReceiver.connect(address.host, address.port, "VFOA");
             try {
-              const result = await connected.testConnection();
+              const result = await connected.testConnection(expectedModel);
               emit({ type: "hamlibTest", daemon, ...result });
             } finally {
               connected.close();
@@ -755,7 +974,7 @@ async function main() {
           } else {
             const connected = await HamlibRotator.connect(address);
             try {
-              const result = await connected.testConnection();
+              const result = await connected.testConnection(expectedModel);
               emit({ type: "hamlibTest", daemon, ...result });
             } finally {
               await connected.shutdown();
@@ -771,18 +990,59 @@ async function main() {
         requestSingleTx(options.armed === true);
         return;
       }
+      if (operation === "saveRotatorPreference" && desktopApp) {
+        if (typeof options.useRotator !== "boolean") throw new Error("Invalid Rotator switch setting.");
+        const updated = await storeSettings({ preferences: { useRotator: options.useRotator } });
+        if (gatewayEngine) emit({ type: "gatewaySettings", settings: updated.settings });
+        return;
+      }
+      if (operation === "orbitStatus" || operation === "refreshKeps") {
+        requestId = options.requestId;
+        const source = orbitSource(options.source, selectGroup(options.group));
+        const provider = source.catalogProvider;
+        if (operation === "orbitStatus") {
+          emitOrbitStatus(provider, await source.catalogTiming());
+          return;
+        }
+        const result = { type: "kepsRefresh", provider, requestId: options.requestId };
+        if (kepsRefresh) {
+          emit({ ...result, message: "An orbital catalog download is already in progress." });
+          return;
+        }
+        const controller = new AbortController();
+        kepsRefresh = controller;
+        try {
+          const automatic = options.automatic === true;
+          await source.refreshCatalog(controller.signal, automatic);
+          if (automatic && !controller.signal.aborted) {
+            emitOrbitStatus(provider, await source.catalogTiming());
+          }
+          if (!controller.signal.aborted) emit(result);
+        } catch (error) {
+          if (!controller.signal.aborted) emit({ ...result, message: errorText(error),
+            retryAt: iso(Date.now() + ORBIT_RETRY_REFRESH_MS) });
+        } finally {
+          kepsRefresh = undefined;
+        }
+        return;
+      }
       if (operation === "saveDisplayPreferences" && desktopApp) {
         const preferences: Message = {};
         if (options.mapLayers !== undefined) preferences.mapLayers = options.mapLayers;
+        if (options.basemap !== undefined) preferences.basemap = options.basemap;
+        if (options.mapView !== undefined) preferences.mapView = options.mapView;
         if (options.plot !== undefined) preferences.plot = options.plot;
         if (options.heardOnly !== undefined) preferences.heardOnly = options.heardOnly;
         if (options.heardHours !== undefined) preferences.heardHours = options.heardHours;
-        await storeSettings({ preferences });
+        const updated = await storeSettings({ preferences });
+        if (gatewayEngine) emit({ type: "gatewaySettings", settings: updated.settings });
         return;
       }
       if (operation === "saveStationSettings") {
         if (!desktopApp) throw new Error("Edit station settings on the station computer.");
-        if (session || homing || savingSettings) throw new Error("Wait for the current station operation to finish.");
+        if (session || homing || savingSettings || daemonJobs.has("rotctld")) {
+          throw new Error("Wait for the current station operation to finish.");
+        }
         savingSettings = true;
         pendingHome = undefined;
         try {
@@ -800,6 +1060,8 @@ async function main() {
             await discardCableCheckpoint();
           }
           station = updated.profile;
+          orbitPreferences = updated.settings.preferences;
+          homeAfterPass = updated.settings.preferences.homeAfterPass;
           emit({ type: "stationSettings", settings: updated.settings, location: stationLocation(station),
             cableWrap: cable?.snapshot(), rotatorChanged });
         } finally {
@@ -819,7 +1081,7 @@ async function main() {
           const records = await orbitSource(options.source, group).catalog(controller.signal);
           if (controller.signal.aborted) return;
           const time = Date.now();
-          const members = catalogTargets(records).filter((entry) => selectedGroup === "noaa" ||
+          const members = catalogTargets(records).filter((entry) =>
             inGroup(selectedGroup, station.satellites.get(entry.noradId) ?? entry));
           const memberIds = new Set(members.map((member) => member.noradId));
           const groupedRecords = records.filter((record) => memberIds.has((record as { NORAD_CAT_ID: number }).NORAD_CAT_ID));
@@ -870,26 +1132,64 @@ async function main() {
         } catch (error) {
           if (!amsatMonitor.signal.aborted) throw error;
         }
+      } else if (operation === "monitorRigctld") {
+        const address = endpoint(options.rig, "Radio");
+        rigMonitor?.abort();
+        const controller = new AbortController();
+        rigMonitor = controller;
+        const signal = controller.signal;
+        let last: boolean | undefined;
+        let previousStatus: string | undefined;
+        try {
+          for (;;) {
+            const connected = address ? await probeHamlibPort(address).catch(() => false) : false;
+            if (signal.aborted) return;
+            if (last !== connected) {
+              emit({ type: "rigctldStatus", requestId: options.requestId, connected });
+              last = connected;
+            }
+            if (!address) return;
+            if (!connected) previousStatus = undefined;
+            if (connected && !session && !daemonJobs.has("rigctld")) {
+              const reading = new AbortController();
+              radioReadback = reading;
+              const readSignal = AbortSignal.any([signal, reading.signal]);
+              let radio: HamlibReceiver | undefined;
+              let details: Message | undefined;
+              try {
+                radio = await HamlibReceiver.connect(address.host, address.port, "VFOA", readSignal);
+                details = { status: await radio.readRadioStatus() };
+              } catch (error) {
+                if (!readSignal.aborted) details = { message: errorText(error) };
+              } finally {
+                radio?.close();
+                if (radioReadback === reading) radioReadback = undefined;
+              }
+              if (!readSignal.aborted && details) {
+                const current = JSON.stringify(details);
+                if (current !== previousStatus) {
+                  emit({ type: "radioStatus", requestId: options.requestId, ...details });
+                  previousStatus = current;
+                }
+              }
+            }
+            await delay(5_000, undefined, { signal });
+          }
+        } catch (error) {
+          if (!signal.aborted) throw error;
+        } finally {
+          if (rigMonitor === controller) rigMonitor = undefined;
+        }
       } else if (operation === "monitorRotator") {
         if (homing) throw new Error("Wait for Return Home to finish.");
         pendingHome = undefined;
-        rotatorMonitor?.abort();
-        if (cable) {
+        if (cable && monitorAddress !== options.rotator) {
           cable.invalidate();
+          lastCableRead = undefined;
           mountGeneration += 1;
         }
         monitorAddress = options.rotator;
-        const controller = new AbortController();
-        rotatorMonitor = controller;
-        try {
-          await monitorRotator(options, controller.signal);
-        } catch (error) {
-          if (!controller.signal.aborted) {
-            emit({ type: "rotatorPosition", requestId: options.requestId, message: errorText(error) });
-          }
-        } finally {
-          if (rotatorMonitor === controller) rotatorMonitor = undefined;
-        }
+        await watchRotator(options);
       } else if (operation === "calibrateCableWrap") {
         pendingHome = undefined;
         await calibrateCable(options);
@@ -902,12 +1202,13 @@ async function main() {
       } else if (operation === "stop") {
         session?.abort();
       } else if (operation === "replay" || operation === "live") {
-        if (savingSettings || homing) throw new Error("Wait for the current station operation to finish.");
+        if (savingSettings || homing || daemonJobs.size) throw new Error("Wait for the current station operation to finish.");
         if (session) throw new Error("A pass is already running.");
         pendingHome = undefined;
         lookup?.abort();
         const controller = new AbortController();
         session = controller;
+        radioReadback?.abort();
         try {
           if (operation === "replay") {
             preview?.abort();
@@ -925,6 +1226,8 @@ async function main() {
       }
     } catch (error) {
       emit({ type: "error", operation, group, requestId, message: errorText(error) });
+    } finally {
+      if (gatewayEngine && typeof brokerRequest === "number") emit({ type: "commandComplete", brokerRequest });
     }
   }
 
@@ -939,7 +1242,9 @@ async function main() {
     }
     lookup?.abort();
     preview?.abort();
+    kepsRefresh?.abort();
     rotatorMonitor?.abort();
+    rigMonitor?.abort();
     amsatMonitor.abort();
     daemonStartup.abort();
     session?.abort();
@@ -953,6 +1258,7 @@ async function main() {
   const saved = [...station.satellites.values()];
   emit({
     type: "ready",
+    canRestartHamlib: process.platform === "win32",
     cableWrap: cable?.snapshot(),
     location: stationLocation(station),
     settings: desktopApp ? initial.settings : undefined,
@@ -963,19 +1269,8 @@ async function main() {
   });
   if (desktopApp) {
     const { preferences } = initial.settings;
-    for (const [daemon, address] of [
-      ["rigctld", preferences.radioAddress],
-      ["rotctld", preferences.rotatorAddress],
-    ] as const) {
-      const config = preferences[daemon];
-      if (!config.autoStart) continue;
-      void startHamlibDaemon(daemon, config, endpoint(address, daemon)!, stationFile, daemonStartup.signal)
-        .then((status) => emit({ type: "hamlibStartup", daemon, status, address }))
-        .catch((error: unknown) => {
-          if (!daemonStartup.signal.aborted) {
-            emit({ type: "hamlibStartup", daemon, status: "error", address, message: errorText(error) });
-          }
-        });
+    for (const daemon of ["rigctld", "rotctld"] as const) {
+      if (preferences[daemon].autoStart) void launchDaemon(daemon);
     }
   }
 }

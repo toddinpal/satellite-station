@@ -5,7 +5,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { startHamlibDaemon } from "../dist/hamlib-daemons.js";
+import { HamlibStartupError, startHamlibDaemon } from "../dist/hamlib-daemons.js";
 import { loadStationSettings, saveStationSettings } from "../dist/station-settings.js";
 import { maidenheadCenter, maidenheadGrid } from "../dist/location.js";
 
@@ -63,6 +63,21 @@ test("a listening Hamlib port is left untouched without sending any commands", a
   assert.equal(status, "existing");
   assert.equal(bytes, 0);
   assert.equal(listener.listening, true);
+});
+
+test("a daemon startup failure reports the path to its actual log", async (t) => {
+  const path = await fixture(t);
+  const server = createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  const log = join(path, "..", "rotctld-startup.log");
+  await assert.rejects(startHamlibDaemon("rotctld", {
+    autoStart: true, executable: join(path, "..", "missing-rotctld"), serial: "COM6", model: 603, baud: 115200,
+  }, { host: "127.0.0.1", port }, path, AbortSignal.timeout(3500)),
+  (error) => error instanceof HamlibStartupError && error.logPath === log);
+  await readFile(log);
 });
 
 test("grid settings use the center while retaining station height", async (t) => {

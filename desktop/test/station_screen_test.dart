@@ -1,13 +1,21 @@
 import 'dart:async';
-import 'dart:ui' show PointerDeviceKind;
+import 'dart:math' as math;
+import 'dart:ui'
+    show FragmentProgram, ImageByteFormat, PictureRecorder, PointerDeviceKind;
 import 'package:flutter/gestures.dart' show PointerScrollEvent;
 
 import 'package:flutter/services.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:satellite_station/bridge.dart';
+import 'package:satellite_station/city_lights_texture.dart';
 import 'package:satellite_station/main.dart';
+import 'package:satellite_station/round_world_map.dart';
 import 'package:satellite_station/sky_plot.dart';
+import 'package:satellite_station/world_map_layers.dart';
+import 'package:satellite_station/world_plot.dart' show MapProjection, MapView;
 
 class TestConnection implements StationConnection {
   TestConnection({
@@ -28,6 +36,7 @@ class TestConnection implements StationConnection {
   @override
   Future<void> start() async => show({
     'type': 'ready',
+    'canRestartHamlib': true,
     if (cableWrap != null) 'cableWrap': cableWrap,
     'location': {
       'latitudeDeg': 39.7392,
@@ -85,6 +94,211 @@ class TestConnection implements StationConnection {
 }
 
 void main() {
+  test('round map bundles its shader and world texture', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final program = await FragmentProgram.fromAsset('shaders/round_world.frag');
+    program.fragmentShader().dispose();
+    final texture = await rootBundle.load('assets/basic-world-geographic.png');
+    expect(texture.lengthInBytes, greaterThan(0));
+    final lights = await rootBundle.load('assets/black-marble-geographic.png');
+    expect(lights.lengthInBytes, greaterThan(0));
+  });
+
+  test('rectangular city lights are masked by the solar terminator', () async {
+    TestWidgetsFlutterBinding.ensureInitialized();
+    final lights = await loadMapTexture('assets/black-marble-mercator.png');
+    const denver = (lat: 39.7392, lon: -104.9903);
+    final size = Size.square(lights.width.toDouble());
+    final origin = projectWorld(denver, size) - const Offset(8, 8);
+    final visible = origin & const Size(16, 16);
+
+    Future<int> brightestPixel(WorldPoint sun) async {
+      final recorder = PictureRecorder();
+      WorldMapLayers(
+        layers: const {MapLayer.cityLights},
+        satellite: null,
+        heightKm: null,
+        sun: sun,
+        track: const [],
+        worldWidth: size.width,
+        visible: visible,
+        view: const MapView(),
+        cityLights: lights,
+      ).paint(Canvas(recorder), visible.size);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(16, 16);
+      try {
+        final rgba = (await image.toByteData(format: ImageByteFormat.rawRgba))!;
+        return [
+          for (var byte = 3; byte < rgba.lengthInBytes; byte += 4)
+            rgba.getUint8(byte),
+        ].reduce(math.max);
+      } finally {
+        image.dispose();
+        picture.dispose();
+      }
+    }
+
+    try {
+      expect(await brightestPixel(denver), 0);
+      expect(
+        await brightestPixel((lat: -denver.lat, lon: denver.lon + 180)),
+        greaterThan(100),
+      );
+    } finally {
+      lights.dispose();
+    }
+  });
+
+  test('round projections preserve observer center and bearings', () {
+    const here = (lat: 0.0, lon: 179.0);
+    const east = (lat: 0.0, lon: -91.0);
+    const opposite = (lat: 0.0, lon: -1.0);
+    const equidistant = AzimuthalProjection(here, MapProjection.equidistant);
+    const equalArea = AzimuthalProjection(here, MapProjection.equalArea);
+    expect(equidistant.project(here), Offset.zero);
+    expect(equidistant.project(east)!.dx, closeTo(0.5, 1e-10));
+    expect(equalArea.project(east)!.dx, closeTo(math.sqrt(0.5), 1e-10));
+    expect(equidistant.project(opposite), isNull);
+    expect(
+      equidistant.project((lat: 30.0, lon: 179.0))!.dy,
+      closeTo(-1 / 6, 1e-10),
+    );
+  });
+
+  testWidgets(
+    'round map centers on the observer and persists display options',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 900);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final bridge = TestConnection(displayPreferences: {'plot': 'world'});
+      await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Map projection'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(
+          CheckedPopupMenuItem<MapProjection>,
+          'Round · Equidistant',
+        ),
+      );
+      await tester.pumpAndSettle();
+      final round = find.byType(RoundWorldMap);
+      final observer = find.byTooltip('Observer · 39.74° N, 104.99° W');
+      expect(round, findsOneWidget);
+      expect(tester.getCenter(observer), tester.getCenter(round));
+      expect(find.byType(TileLayer), findsNothing);
+      expect(find.byTooltip('Basemap'), findsNothing);
+
+      final viewer = find.byType(InteractiveViewer);
+      final viewport = tester
+          .widget<InteractiveViewer>(viewer)
+          .transformationController!;
+      final dashboard = Scrollable.of(tester.element(round)).position;
+      final dashboardOffset = dashboard.pixels;
+      final center = tester.getCenter(viewer);
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: center,
+          kind: PointerDeviceKind.mouse,
+          scrollDelta: const Offset(0, -120),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final mouseZoom = viewport.value.getMaxScaleOnAxis();
+      expect(mouseZoom, greaterThan(1));
+      await tester.sendEventToBinding(
+        PointerScrollEvent(
+          position: center,
+          kind: PointerDeviceKind.trackpad,
+          scrollDelta: const Offset(0, -50),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(viewport.value.getMaxScaleOnAxis(), greaterThan(mouseZoom));
+      expect(dashboard.pixels, dashboardOffset);
+      final beforePan = viewport.value.getTranslation();
+      await tester.dragFrom(
+        center,
+        const Offset(-55, 26),
+        kind: PointerDeviceKind.mouse,
+      );
+      await tester.pumpAndSettle();
+      expect(viewport.value.getTranslation(), isNot(beforePan));
+
+      await tester.tap(find.text('Map options'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.widgetWithText(CheckboxListTile, 'Ground track'));
+      await tester.tap(
+        find.widgetWithText(CheckboxListTile, 'Observer distance rings'),
+      );
+      await tester.ensureVisible(
+        find.widgetWithText(CheckboxListTile, 'Day/night terminator'),
+      );
+      await tester.tap(
+        find.widgetWithText(CheckboxListTile, 'Day/night terminator'),
+      );
+      final cityLights = find.widgetWithText(CheckboxListTile, 'City lights');
+      await tester.ensureVisible(cityLights);
+      await tester.tap(cityLights);
+      await tester.pumpAndSettle();
+      final brightness = find.byKey(const ValueKey('city-lights-brightness'));
+      await tester.ensureVisible(brightness);
+      await tester.tapAt(tester.getCenter(brightness) - const Offset(35, 0));
+      await tester.pumpAndSettle();
+      final intensity = tester.widget<Slider>(brightness).value;
+      expect(intensity, lessThan(0.75));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+
+      final change = bridge.sent.lastWhere(
+        (event) => event['command'] == 'saveDisplayPreferences',
+      );
+      expect(change['mapView'], {
+        'projection': 'equidistant',
+        'details': ['arrows', 'labels', 'rings'],
+        'nightOpacity': 0.56,
+        'cityLightIntensity': intensity,
+      });
+      expect(change['mapLayers'], contains('daylight'));
+      expect(change['mapLayers'], contains('cityLights'));
+      expect(find.text('NASA Black Marble 2016'), findsOneWidget);
+
+      await tester.tap(find.byTooltip('Map projection'));
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.widgetWithText(CheckedPopupMenuItem<MapProjection>, 'Rectangular'),
+      );
+      await tester.pumpAndSettle();
+      expect(round, findsNothing);
+      expect(find.byType(FlutterMap), findsOneWidget);
+      expect(find.byKey(const ValueKey('map-options-basemap')), findsNothing);
+      expect(find.text('NASA Black Marble 2016'), findsOneWidget);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  test('world map overlays use the same projection as OpenStreetMap tiles', () {
+    const crs = Epsg3857();
+    const zoom = 4.0;
+    final world = Size.square(crs.scale(zoom));
+    for (final point in [
+      (lat: 0.0, lon: 0.0),
+      (lat: 39.7392, lon: -104.9903),
+      (lat: -67.5, lon: 179.8),
+      (lat: 90.0, lon: -179.8),
+    ]) {
+      final overlay = projectWorld(point, world);
+      final tile = crs.latLngToOffset(
+        LatLng(point.lat.clamp(-mercatorLimit, mercatorLimit), point.lon),
+        zoom,
+      );
+      expect((tile - overlay).distance, lessThan(0.00001));
+    }
+  });
   testWidgets('restores world map settings and saves layer toggles', (
     tester,
   ) async {
@@ -92,36 +306,65 @@ void main() {
       displayPreferences: {
         'plot': 'world',
         'mapLayers': ['grid', 'sun'],
+        'basemap': 'terrain',
       },
     );
     await tester.pumpWidget(StationApp(connection: bridge));
     await tester.pumpAndSettle();
-    final grid = find.widgetWithText(FilterChip, 'Maidenhead');
-    expect(tester.widget<FilterChip>(grid).selected, isTrue);
+    expect(find.text('Terrain and labels: Natural Earth'), findsOneWidget);
+    expect(find.byType(TileLayer), findsNothing);
+    for (final label in ['Footprint', 'Maidenhead', 'Sun', 'Moon']) {
+      expect(find.widgetWithText(FilterChip, label), findsNothing);
+    }
+    expect(find.widgetWithText(FilterChip, 'Day/night'), findsNothing);
+    final options = find.text('Map options');
+    await tester.ensureVisible(options);
+    await tester.tap(options);
+    await tester.pumpAndSettle();
+
+    final grid = find.widgetWithText(CheckboxListTile, 'Maidenhead grid');
+    expect(tester.widget<CheckboxListTile>(grid).value, isTrue);
     expect(
       tester
-          .widget<FilterChip>(find.widgetWithText(FilterChip, 'Sun'))
-          .selected,
+          .widget<CheckboxListTile>(
+            find.widgetWithText(CheckboxListTile, 'Sun marker'),
+          )
+          .value,
       isTrue,
     );
-    expect(
-      tester
-          .widget<FilterChip>(find.widgetWithText(FilterChip, 'Footprint'))
-          .selected,
-      isFalse,
-    );
+    for (final label in ['Satellite footprint', 'Moon marker']) {
+      expect(
+        tester
+            .widget<CheckboxListTile>(
+              find.widgetWithText(CheckboxListTile, label),
+            )
+            .value,
+        isFalse,
+      );
+    }
     await tester.ensureVisible(grid);
     await tester.tap(grid);
+    await tester.tap(find.text('Apply'));
     await tester.pumpAndSettle();
     expect(
       bridge.sent.lastWhere(
         (event) => event['command'] == 'saveDisplayPreferences',
-      ),
-      {
-        'command': 'saveDisplayPreferences',
-        'mapLayers': ['sun'],
-      },
+      )['mapLayers'],
+      ['sun'],
     );
+    await tester.tap(options);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Terrain + Maidenhead'));
+    await tester.tap(find.text('Apply'));
+    await tester.pumpAndSettle();
+    expect(find.text('Terrain'), findsNothing);
+    expect(find.byType(TileLayer), findsNothing);
+    final terrain = bridge.sent.lastWhere(
+      (event) => event['command'] == 'saveDisplayPreferences',
+    );
+    expect(terrain['basemap'], 'terrain');
+    expect(terrain['mapLayers'], containsAll(['grid', 'daylight', 'sun']));
+    expect((terrain['mapView'] as Map)['projection'], 'mercator');
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -258,12 +501,33 @@ void main() {
     await tester.tap(find.text('Hamlib'));
     await tester.pumpAndSettle();
     expect(find.text('rigctld Hamlib model ID'), findsOneWidget);
+    await tester.tap(find.text('Start rigctld'));
+    expect(bridge.sent.last, {'command': 'startHamlib', 'daemon': 'rigctld'});
+    bridge.show({
+      'type': 'hamlibStartup',
+      'daemon': 'rigctld',
+      'status': 'existing',
+      'address': '127.0.0.1:4532',
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Already listening on 127.0.0.1:4532'), findsOneWidget);
+    await tester.tap(find.text('Restart rigctld'));
+    expect(bridge.sent.last, {'command': 'restartHamlib', 'daemon': 'rigctld'});
+    bridge.show({
+      'type': 'hamlibStartup',
+      'daemon': 'rigctld',
+      'status': 'restarted',
+      'address': '127.0.0.1:4532',
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Restarted on 127.0.0.1:4532'), findsWidgets);
     await tester.tap(find.text('Test rigctld connection'));
     await tester.pumpAndSettle();
     expect(bridge.sent.last, {
       'command': 'testHamlib',
       'daemon': 'rigctld',
       'address': '127.0.0.1:4532',
+      'model': 1020,
     });
     bridge.show({
       'type': 'hamlibTest',
@@ -273,7 +537,9 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(find.text('Connected to FT-817 · 437.800000 MHz'), findsOneWidget);
-    await tester.tap(find.text('Start rigctld automatically'));
+    final autoStart = find.text('Start rigctld automatically');
+    await tester.ensureVisible(autoStart);
+    await tester.tap(autoStart);
     await tester.pumpAndSettle();
     await tester.tap(find.text('Apply'));
     await tester.pumpAndSettle();
@@ -285,6 +551,52 @@ void main() {
     expect(settings['preferences']['rigctld']['autoStart'], isTrue);
     expect(settings['preferences']['rigctld']['serial'], 'COM17');
     expect(settings['preferences']['rotctld']['autoStart'], isNull);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('rotctld startup error opens its log and configuration', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const launcher = MethodChannel('plugins.flutter.io/url_launcher');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final opened = <String>[];
+    messenger.setMockMethodCallHandler(launcher, (call) async {
+      opened.add(call.arguments['url'] as String);
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(launcher, null));
+    final bridge = TestConnection();
+    await tester.pumpWidget(StationApp(connection: bridge));
+    await tester.pumpAndSettle();
+    const logPath = '/Station files/rotctld-startup.log';
+    bridge.show({
+      'type': 'hamlibStartup',
+      'daemon': 'rotctld',
+      'status': 'error',
+      'message': 'rotctld exited during startup.',
+      'logPath': logPath,
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('rotctld exited during startup.'), findsOneWidget);
+    await tester.tap(find.text('Open log'));
+    await tester.pumpAndSettle();
+    expect(opened, [Uri.file(logPath).toString()]);
+    await tester.tap(find.text('Configure rotctld'));
+    await tester.pumpAndSettle();
+    final testButton = find.text('Test rotctld connection');
+    expect(testButton.hitTestable(), findsOneWidget);
+    await tester.tap(testButton);
+    await tester.pumpAndSettle();
+    expect(bridge.sent.last, {
+      'command': 'testHamlib',
+      'daemon': 'rotctld',
+      'address': '127.0.0.1:4533',
+      'model': 603,
+    });
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -327,6 +639,12 @@ void main() {
         'type': 'phase',
         'phase': 'tracking',
         'name': 'ISS FM voice repeater',
+        'pass': {
+          'elements': {
+            'source': 'CelesTrak',
+            'epoch': '2026-12-11T16:15:22.000Z',
+          },
+        },
       });
       bridge.show({
         'type': 'sample',
@@ -369,6 +687,10 @@ void main() {
       expect(bridge.sent, hasLength(commandsBeforeSelection));
       expect(find.text('Next selection · AO-7 Mode B'), findsOneWidget);
       expect(find.text('ISS FM voice repeater'), findsOneWidget);
+      final currentEpoch = find.text(
+        'Keps · CelesTrak · Epoch 2026-12-11 16:15:22 UTC',
+      );
+      expect(currentEpoch, findsOneWidget);
       expect(find.text('RX frequency · FM'), findsOneWidget);
       expect(find.text('TX estimate · FM'), findsOneWidget);
       expect(find.text('Stop pass'), findsOneWidget);
@@ -376,6 +698,17 @@ void main() {
       await tester.pumpAndSettle();
       expect(bridge.sent.last['command'], 'preview');
       expect(bridge.sent.last['noradId'], 7530);
+      expect(currentEpoch, findsNothing);
+      bridge.show({
+        'type': 'preview',
+        'requestId': bridge.sent.last['requestId'],
+        'elements': {'source': 'AMSAT', 'epoch': '2026-12-11T15:34:56.000Z'},
+      });
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Keps · AMSAT · Epoch 2026-12-11 15:34:56 UTC'),
+        findsOneWidget,
+      );
       expect(find.text('RX frequency · USB'), findsOneWidget);
       expect(find.text('TX estimate · LSB'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
@@ -434,6 +767,198 @@ void main() {
       bridge.show({'type': 'cableWrap', 'cableWrap': cable});
       await tester.pumpAndSettle();
       expect(tester.widget<SwitchListTile>(switchFinder).onChanged, isNull);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('restores rotator selection but waits for cable confirmation', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final cable = {
+      'neutralAzimuthDeg': 0,
+      'clockwiseDeg': 180,
+      'counterclockwiseDeg': 180,
+    };
+    final bridge = TestConnection(
+      cableWrap: cable,
+      displayPreferences: {'useRotator': true},
+    );
+    await tester.pumpWidget(StationApp(connection: bridge));
+    await tester.pumpAndSettle();
+    final rotator = find.widgetWithText(SwitchListTile, 'Rotator');
+    final track = find.widgetWithText(FilledButton, 'Track live');
+    expect(tester.widget<SwitchListTile>(rotator).value, isTrue);
+    expect(tester.widget<FilledButton>(track).onPressed, isNull);
+    expect(bridge.sent.where((event) => event['command'] == 'live'), isEmpty);
+    final savedRotatorValues = bridge.sent
+        .where((event) => event['command'] == 'saveRotatorPreference')
+        .map((event) => event['useRotator']);
+
+    await tester.tap(rotator);
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(rotator).value, isFalse);
+    expect(tester.widget<FilledButton>(track).onPressed, isNotNull);
+    expect(savedRotatorValues, [false]);
+
+    bridge.show({
+      'type': 'cableWrap',
+      'cableWrap': {...cable, 'cableOffsetDeg': 0},
+    });
+    await tester.pumpAndSettle();
+    await tester.tap(rotator);
+    await tester.pumpAndSettle();
+    expect(savedRotatorValues, [false, true]);
+    await tester.tap(track);
+    await tester.pumpAndSettle();
+    expect(bridge.sent.last['command'], 'live');
+    expect(bridge.sent.last['rotator'], '127.0.0.1:4533');
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('refreshes Keps during tracking and keeps the last good time', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final bridge = TestConnection();
+    await tester.pumpWidget(StationApp(connection: bridge));
+    await tester.pumpAndSettle();
+    expect(
+      bridge.sent.firstWhere((event) => event['command'] == 'orbitStatus'),
+      {'command': 'orbitStatus', 'source': 'amsat', 'group': 'all'},
+    );
+    final now = DateTime.now().toUtc();
+    const interval = Duration(hours: 2);
+    final due = now.add(const Duration(minutes: 15));
+    bridge.show({
+      'type': 'orbitStatus',
+      'provider': 'AMSAT',
+      'downloadedAt': due.subtract(interval).toIso8601String(),
+      'refreshAt': due.toIso8601String(),
+    });
+    await tester.pumpAndSettle();
+    final keps = find.textContaining('Keps · AMSAT');
+    final initial = tester.widget<Text>(keps).data;
+    expect(initial, contains('Updated'));
+    expect(find.textContaining(RegExp(r'^Next .* · in ')), findsOneWidget);
+
+    await tester.tap(find.text('Track live'));
+    bridge.show({'type': 'phase', 'phase': 'tracking'});
+    await tester.pumpAndSettle();
+    final button = find.byTooltip('Refresh Keps');
+    await tester.tap(button);
+    await tester.pump();
+    final refresh = bridge.sent.last;
+    expect(refresh['command'], 'refreshKeps');
+    expect(refresh['source'], 'amsat');
+    final refreshButton = find.ancestor(
+      of: button,
+      matching: find.byType(IconButton),
+    );
+    expect(tester.widget<IconButton>(refreshButton).onPressed, isNull);
+    bridge.show({
+      'type': 'kepsRefresh',
+      'provider': 'AMSAT',
+      'requestId': refresh['requestId'],
+      'message': 'Mock provider failure',
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Keps refresh failed'), findsOneWidget);
+    expect(tester.widget<Text>(keps).data, initial);
+    expect(find.textContaining(RegExp(r'^Next .* · in ')), findsOneWidget);
+    expect(find.text('Stop pass'), findsOneWidget);
+
+    await tester.tap(button);
+    await tester.pump();
+    final retry = bridge.sent.last;
+    bridge.show({
+      'type': 'orbitStatus',
+      'provider': 'AMSAT',
+      'downloadedAt': now.toIso8601String(),
+      'refreshAt': now.add(interval).toIso8601String(),
+    });
+    bridge.show({
+      'type': 'kepsRefresh',
+      'provider': 'AMSAT',
+      'requestId': retry['requestId'],
+    });
+    await tester.pumpAndSettle();
+    expect(tester.widget<Text>(keps).data, isNot(initial));
+    expect(find.text('Keps refresh failed'), findsNothing);
+    expect(find.text('Stop pass'), findsOneWidget);
+    expect(bridge.sent.last, retry);
+    final countdown = find.textContaining(RegExp(r'^Next .* · in '));
+    final firstCountdown = tester.widget<Text>(countdown).data;
+    await tester.runAsync(
+      () => Future<void>.delayed(const Duration(milliseconds: 1100)),
+    );
+    await tester.pump(const Duration(seconds: 1));
+    expect(tester.widget<Text>(countdown).data, isNot(firstCountdown));
+
+    tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Upcoming AOS'));
+    await tester.pumpAndSettle();
+    expect(button.hitTestable(), findsOneWidget);
+    expect(countdown.hitTestable(), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'automatically refreshes expired Keps with no satellite selected',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final bridge = TestConnection();
+      await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('All amateur'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('NOAA satellites').last);
+      await tester.pumpAndSettle();
+      final now = DateTime.now().toUtc();
+      final track = find.widgetWithText(FilledButton, 'Track live');
+      expect(tester.widget<FilledButton>(track).onPressed, isNull);
+      bridge.show({
+        'type': 'orbitStatus',
+        'provider': 'SatNOGS',
+        'downloadedAt': now
+            .subtract(const Duration(hours: 3))
+            .toIso8601String(),
+        'refreshAt': now.subtract(const Duration(hours: 1)).toIso8601String(),
+      });
+      await tester.pump(const Duration(seconds: 1));
+      final refresh = bridge.sent.last;
+      expect(refresh['command'], 'refreshKeps');
+      expect(refresh['group'], 'noaa');
+      expect(refresh['automatic'], isTrue);
+      await tester.pump(const Duration(seconds: 1));
+      expect(bridge.sent.where((event) => event['command'] == 'refreshKeps'), [
+        refresh,
+      ]);
+
+      bridge.show({
+        'type': 'kepsRefresh',
+        'provider': 'SatNOGS',
+        'requestId': refresh['requestId'],
+        'message': 'Mock provider failure',
+        'retryAt': now.add(const Duration(minutes: 5)).toIso8601String(),
+      });
+      await tester.pump(const Duration(seconds: 1));
+      expect(bridge.sent.where((event) => event['command'] == 'refreshKeps'), [
+        refresh,
+      ]);
+      expect(find.text('Keps refresh failed'), findsOneWidget);
+      expect(find.textContaining(RegExp(r'^Next .* · in ')), findsOneWidget);
+      expect(bridge.sent.where((event) => event['command'] == 'live'), isEmpty);
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -556,6 +1081,7 @@ void main() {
         'lastHeard': [reports.first],
       });
       const comment = 'Check the test repeater schedule.';
+      const amsatUrl = 'https://www.amsat.org/live-fm-satellites/#:~:text=ISS';
       bridge.show({
         'type': 'amsatComments',
         'comments': [
@@ -563,6 +1089,7 @@ void main() {
             'names': ['ISS', 'Zarya'],
             'text': comment,
             'category': 'fm',
+            'url': amsatUrl,
           },
         ],
       });
@@ -571,7 +1098,46 @@ void main() {
       final so50 = find.widgetWithText(ListTile, 'SO-50 FM');
       expect(iss, findsOneWidget);
       expect(so50, findsNothing);
-      expect(find.byTooltip(comment), findsNWidgets(2));
+      expect(
+        find.byWidgetPredicate(
+          (widget) =>
+              widget is Tooltip &&
+              widget.richMessage?.toPlainText().startsWith(comment) == true,
+        ),
+        findsNWidgets(2),
+      );
+      const launcher = MethodChannel('plugins.flutter.io/url_launcher');
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      final opened = <String>[];
+      messenger.setMockMethodCallHandler(launcher, (call) async {
+        if (call.method != 'launch') return false;
+        final url = (call.arguments as Map)['url'] as String;
+        opened.add(url);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(launcher, null));
+      final title = find.descendant(
+        of: iss,
+        matching: find.text('ISS FM voice repeater'),
+      );
+      final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+      await pointer.addPointer(location: const Offset(2, 2));
+      await pointer.moveTo(tester.getCenter(title));
+      await tester.pumpAndSettle();
+      final link = find.text('Open on AMSAT ↗');
+      expect(link, findsOneWidget);
+      await pointer.moveTo(tester.getCenter(link));
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(link);
+      await pointer.removePointer();
+      await tester.pumpAndSettle();
+      expect(opened, [amsatUrl]);
+      await tester.longPress(title);
+      await tester.pumpAndSettle();
+      await tester.tap(link);
+      await tester.pumpAndSettle();
+      expect(opened, [amsatUrl, amsatUrl]);
 
       final satellites = [
         {
@@ -602,7 +1168,7 @@ void main() {
       );
       expect(
         tester.widget<SkyPlot>(find.byType(SkyPlot)).markers.single.comment,
-        comment,
+        (text: comment, url: Uri.parse(amsatUrl)),
       );
 
       await tester.tap(find.text('Upcoming AOS'));
@@ -637,72 +1203,231 @@ void main() {
       await tester.pumpAndSettle();
       expect(iss, findsOneWidget);
       expect(so50, findsOneWidget);
-      expect(
-        bridge.sent.last,
-        {'command': 'saveDisplayPreferences', 'heardOnly': false},
-      );
+      expect(bridge.sent.last, {
+        'command': 'saveDisplayPreferences',
+        'heardOnly': false,
+      });
       await tester.pumpWidget(const SizedBox());
     },
   );
 
-  testWidgets('main panel shows observer and measured antenna position', (
+  testWidgets(
+    'the satellite panel contains five readouts above the side-by-side hardware panels',
+    (tester) async {
+      tester.view.physicalSize = const Size(1280, 800);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      final bridge = TestConnection();
+      await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      final observer = find.text(
+        'Observer · 39.7392° N, 104.9903° W · Grid DM79MR',
+      );
+      expect(observer, findsOneWidget);
+      final heading = find.text('Antenna rotator');
+      final radio = find.text('Radio');
+      final panel = find.byKey(const ValueKey('selected-satellite-panel'));
+      for (final readout in [
+        'Azimuth',
+        'Elevation',
+        'Distance',
+        'RX frequency · FM',
+        'TX estimate · FM',
+      ]) {
+        expect(
+          find.descendant(of: panel, matching: find.text(readout)),
+          findsOneWidget,
+        );
+      }
+      expect(
+        tester.getTopLeft(heading).dy,
+        greaterThan(tester.getBottomLeft(panel).dy),
+      );
+      expect(tester.getTopLeft(radio).dy, tester.getTopLeft(heading).dy);
+      expect(
+        tester.getTopLeft(radio).dx,
+        greaterThan(tester.getTopLeft(heading).dx),
+      );
+      final request = bridge.sent.firstWhere(
+        (r) => r['command'] == 'monitorRotator',
+      );
+      expect(request['rotator'], '127.0.0.1:4533');
+      final position = {
+        'type': 'rotatorPosition',
+        'requestId': request['requestId'],
+        'azimuthDeg': 45,
+        'elevationDeg': 20,
+      };
+      bridge.show(position);
+      await tester.pumpAndSettle();
+      final antenna = find.text('Antenna position · 45.0° az, 20.0° el');
+      expect(antenna, findsOneWidget);
+      expect(tester.getTopLeft(antenna).dx, tester.getTopLeft(heading).dx);
+      final homeButton = find.widgetWithText(TextButton, 'Return Home');
+      expect(tester.widget<TextButton>(homeButton).onPressed, isNotNull);
+      await tester.tap(homeButton);
+      expect(bridge.sent.last, {'command': 'rotatorHome'});
+      bridge.show({
+        'type': 'rotatorHome',
+        'position': {'azimuthDeg': 0, 'elevationDeg': 0},
+        'atHome': true,
+      });
+      await tester.pumpAndSettle();
+      final homePosition = find.text(
+        'Antenna position · 0.0° az, 0.0° el · Home',
+      );
+      expect(homePosition, findsOneWidget);
+      expect(find.textContaining('Rotator at home'), findsNothing);
+      expect(tester.widget<TextButton>(homeButton).onPressed, isNull);
+      expect(bridge.sent.any((r) => r['command'] == 'live'), isFalse);
+      bridge.show({...position, 'azimuthDeg': 46});
+      await tester.pumpAndSettle();
+      expect(
+        find.text('Antenna position · 46.0° az, 20.0° el'),
+        findsOneWidget,
+      );
+      expect(homePosition, findsNothing);
+      bridge.show({
+        'type': 'rotatorPosition',
+        'requestId': request['requestId'],
+        'message': 'Connection lost',
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('Antenna position unavailable'), findsOneWidget);
+      expect(find.text('Antenna position · 46.0° az, 20.0° el'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('daemon disconnects warn on the relevant readouts and clear', (
     tester,
   ) async {
-    tester.view.physicalSize = const Size(1280, 800);
-    tester.view.devicePixelRatio = 1;
-    addTearDown(tester.view.resetPhysicalSize);
-    addTearDown(tester.view.resetDevicePixelRatio);
     final bridge = TestConnection();
     await tester.pumpWidget(StationApp(connection: bridge));
     await tester.pumpAndSettle();
-    expect(
-      find.text('Observer · 39.7392° N, 104.9903° W · Grid DM79MR'),
-      findsOneWidget,
+    final radio = bridge.sent.firstWhere(
+      (message) => message['command'] == 'monitorRigctld',
     );
-    final request = bridge.sent.firstWhere(
-      (r) => r['command'] == 'monitorRotator',
+    final rotator = bridge.sent.firstWhere(
+      (message) => message['command'] == 'monitorRotator',
     );
-    expect(request['rotator'], '127.0.0.1:4533');
-    final position = {
+    bridge.show({
+      'type': 'rigctldStatus',
+      'requestId': radio['requestId'],
+      'connected': false,
+    });
+    bridge.show({
       'type': 'rotatorPosition',
-      'requestId': request['requestId'],
+      'requestId': rotator['requestId'],
+      'message': 'rotctld unavailable',
+    });
+    await tester.pumpAndSettle();
+    expect(find.byTooltip('rigctld is unreachable'), findsNWidgets(2));
+    expect(
+      tester
+          .widget<Text>(find.text('Antenna position unavailable'))
+          .style
+          ?.color,
+      const Color(0xFFFF8A88),
+    );
+    expect(
+      tester.widget<Text>(find.text('rigctld unavailable')).style?.color,
+      const Color(0xFFFF8A88),
+    );
+    expect(find.text('Configure rotctld'), findsOneWidget);
+    await tester.tap(find.text('Configure rigctld'));
+    await tester.pumpAndSettle();
+    expect(find.text('Test rigctld connection'), findsOneWidget);
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    bridge.show({
+      'type': 'rigctldStatus',
+      'requestId': radio['requestId'],
+      'connected': true,
+    });
+    bridge.show({
+      'type': 'rotatorPosition',
+      'requestId': rotator['requestId'],
       'azimuthDeg': 45,
       'elevationDeg': 20,
-    };
-    bridge.show(position);
+      'model': 'GS-232B',
+      'modelId': 603,
+    });
+    bridge.show({
+      'type': 'radioStatus',
+      'requestId': radio['requestId'],
+      'status': {
+        'model': 'FT-991',
+        'modelId': 1035,
+        'activeVfo': 'VFOA',
+        'txVfo': 'VFOB',
+        'split': true,
+        'vfos': [
+          {'vfo': 'VFOA', 'frequencyHz': 437792854, 'mode': 'FM'},
+          {'vfo': 'VFOB', 'frequencyHz': 145992394, 'mode': 'FM'},
+        ],
+      },
+    });
     await tester.pumpAndSettle();
+    expect(find.byTooltip('rigctld is unreachable'), findsNothing);
     expect(find.text('Antenna position · 45.0° az, 20.0° el'), findsOneWidget);
-    final homeButton = find.widgetWithText(TextButton, 'Return Home');
-    expect(tester.widget<TextButton>(homeButton).onPressed, isNotNull);
-    await tester.tap(homeButton);
-    expect(bridge.sent.last, {'command': 'rotatorHome'});
-    bridge.show({
-      'type': 'rotatorHome',
-      'position': {'azimuthDeg': 0, 'elevationDeg': 0},
-      'atHome': true,
-    });
-    await tester.pumpAndSettle();
-    final homePosition = find.text(
-      'Antenna position · 0.0° az, 0.0° el · Home',
-    );
-    expect(homePosition, findsOneWidget);
-    expect(find.textContaining('Rotator at home'), findsNothing);
-    expect(tester.widget<TextButton>(homeButton).onPressed, isNull);
-    expect(bridge.sent.any((r) => r['command'] == 'live'), isFalse);
-    bridge.show({...position, 'azimuthDeg': 46});
-    await tester.pumpAndSettle();
-    expect(find.text('Antenna position · 46.0° az, 20.0° el'), findsOneWidget);
-    expect(homePosition, findsNothing);
-    bridge.show({
-      'type': 'rotatorPosition',
-      'requestId': request['requestId'],
-      'message': 'Connection lost',
-    });
-    await tester.pumpAndSettle();
-    expect(find.text('Antenna position unavailable'), findsOneWidget);
-    expect(find.text('Antenna position · 46.0° az, 20.0° el'), findsNothing);
+    expect(find.text('VFO A · 437.792854 MHz · FM · RX'), findsOneWidget);
+    expect(find.text('VFO B · 145.992394 MHz · FM · TX'), findsOneWidget);
+    expect(find.text('Split · On'), findsOneWidget);
+    for (final (label, daemon) in [
+      ('GS-232B · Model 603', 'rotctld'),
+      ('FT-991 · Model 1035', 'rigctld'),
+    ]) {
+      final model = find.widgetWithText(TextButton, label);
+      await tester.ensureVisible(model);
+      await tester.tap(model);
+      await tester.pumpAndSettle();
+      expect(find.text('Test $daemon connection'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
+    }
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets(
+    'tracking settings save multiple built-in and custom Keplerian sources',
+    (tester) async {
+      final bridge = TestConnection();
+      await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Station settings'));
+      await tester.pumpAndSettle();
+      final addSource = find.widgetWithText(TextButton, 'Add Keplerian source');
+      await tester.ensureVisible(addSource);
+      await tester.tap(addSource);
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'Source name'),
+        'Other satellites',
+      );
+      await tester.enterText(
+        find.widgetWithText(TextFormField, 'HTTPS catalog URL'),
+        'https://example.test/keps.tle',
+      );
+      await tester.tap(find.text('Add'));
+      await tester.pumpAndSettle();
+      final celestrak = find.widgetWithText(FilterChip, 'CelesTrak');
+      await tester.ensureVisible(celestrak);
+      await tester.tap(celestrak);
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+      final settings = bridge.sent.lastWhere(
+        (event) => event['command'] == 'saveStationSettings',
+      );
+      final prefs = (settings['settings'] as Map)['preferences'] as Map;
+      final custom = (prefs['customOrbitSources'] as List).single as Map;
+      expect(custom['url'], 'https://example.test/keps.tle');
+      expect(custom['name'], 'Other satellites');
+      expect(prefs['orbitSources'], ['amsat', custom['id'], 'celestrak']);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   testWidgets('Return Home offers cable recovery from the current heading', (
     tester,
@@ -894,6 +1619,21 @@ void main() {
       expect(bridge.sent.last['command'], 'stop');
       bridge.show({'type': 'done', 'stopped': true});
       await tester.pumpAndSettle();
+      expect(find.text('436.800123 MHz'), findsNothing);
+      final preview = bridge.sent.last;
+      expect(preview['command'], 'preview');
+      bridge.show({
+        'type': 'preview',
+        'requestId': preview['requestId'],
+        'azimuthDeg': 92.5,
+        'elevationDeg': -12.0,
+        'rxHz': 436799321,
+        'rangeKm': 4372,
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('436.799321 MHz'), findsOneWidget);
+      expect(find.text('4372 km'), findsOneWidget);
+      expect(find.text('Calculating current position…'), findsNothing);
       await tester.tap(find.text('Demo replay'));
       await tester.pumpAndSettle();
       expect(bridge.sent.last, {'command': 'replay'});
@@ -923,6 +1663,7 @@ void main() {
         'requestId': preview['requestId'],
         'azimuthDeg': 45,
         'elevationDeg': -20,
+        'rangeKm': 4825.7,
         'satelliteLatitudeDeg': 12.345,
         'satelliteLongitudeDeg': -145.12,
         'satelliteHeightKm': 430,
@@ -940,20 +1681,34 @@ void main() {
         findsOneWidget,
       );
       expect(find.text('geoBoundaries · CC BY 4.0'), findsOneWidget);
+      expect(find.text('Distance'), findsOneWidget);
+      expect(find.text('4826 km'), findsOneWidget);
+      expect(find.text('© OpenStreetMap contributors'), findsOneWidget);
+      expect(
+        tester.widget<TileLayer>(find.byType(TileLayer)).urlTemplate,
+        'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+      );
       expect(find.bySemanticsLabel('Satellite ground track'), findsOneWidget);
-      await tester.tap(find.text('Sun'));
-      await tester.tap(find.text('Moon'));
-      await tester.tap(find.text('Day/night'));
-      await tester.tap(find.text('Maidenhead'));
+      await tester.tap(find.text('Map options'));
+      await tester.pumpAndSettle();
+      for (final label in [
+        'Sun marker',
+        'Moon marker',
+        'Maidenhead grid',
+        'Day/night terminator',
+      ]) {
+        await tester.ensureVisible(find.text(label));
+        await tester.tap(find.text(label));
+      }
+      await tester.tap(find.text('Apply'));
       await tester.pumpAndSettle();
       expect(find.byTooltip('Sun · 7.50° N, 111.00° E'), findsOneWidget);
       expect(find.byTooltip('Moon · 5.00° S, 55.00° W'), findsOneWidget);
       expect(observer, findsOneWidget);
-      final map = find.byType(InteractiveViewer);
+      final map = find.byType(FlutterMap);
       final center = tester.getCenter(map);
-      final viewport = tester
-          .widget<InteractiveViewer>(map)
-          .transformationController!;
+      final camera = tester.widget<FlutterMap>(map).mapController!;
+      final overview = camera.camera.zoom;
       final dashboard = Scrollable.of(tester.element(map)).position;
       final dashboardOffset = dashboard.pixels;
       await tester.sendEventToBinding(
@@ -964,7 +1719,7 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(viewport.value.getMaxScaleOnAxis(), greaterThan(1));
+      expect(camera.camera.zoom, greaterThan(overview));
       await tester.sendEventToBinding(
         PointerScrollEvent(
           position: center,
@@ -974,24 +1729,51 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(dashboard.pixels, dashboardOffset);
-      final beforePan = viewport.value.getTranslation();
+      final beforePan = camera.camera.center;
       await tester.dragFrom(
         center,
         const Offset(-48, 25),
         kind: PointerDeviceKind.mouse,
       );
       await tester.pumpAndSettle();
-      expect(viewport.value.getTranslation(), isNot(beforePan));
+      expect(camera.camera.center, isNot(beforePan));
       await tester.tap(find.byTooltip('Center on satellite'));
       await tester.pumpAndSettle();
-      expect(viewport.value.getMaxScaleOnAxis(), greaterThanOrEqualTo(2.5));
-      final centeredSatellite = viewport.value.getTranslation();
+      expect(camera.camera.center.latitude, closeTo(12.345, 0.001));
+      expect(camera.camera.center.longitude, lessThan(-100));
       await tester.tap(find.byTooltip('Center on observer'));
       await tester.pumpAndSettle();
-      expect(viewport.value.getTranslation(), isNot(centeredSatellite));
+      expect(camera.camera.center.latitude, closeTo(39.7392, 0.001));
+      expect(camera.camera.center.longitude, closeTo(-104.9903, 0.001));
+      final observerCenter = camera.camera.center;
+      final observerZoom = camera.camera.zoom;
+      Future<void> selectBasemap(String label) async {
+        await tester.tap(find.text('Map options'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('map-options-basemap')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text(label).last);
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('Apply'));
+        await tester.pumpAndSettle();
+      }
+
+      await selectBasemap('Basic');
+      expect(find.byType(TileLayer), findsNothing);
+      expect(find.text('Labels: Natural Earth'), findsOneWidget);
+      expect(find.bySemanticsLabel('Satellite ground track'), findsOneWidget);
+      expect(observer, findsOneWidget);
+      expect(camera.camera.center, observerCenter);
+      expect(camera.camera.zoom, observerZoom);
+      expect(bridge.sent.last['command'], 'saveDisplayPreferences');
+      expect(bridge.sent.last['basemap'], 'basic');
+
+      await selectBasemap('OpenStreetMap');
+      expect(find.byType(TileLayer), findsOneWidget);
+      expect(find.text('© OpenStreetMap contributors'), findsOneWidget);
       await tester.tap(find.byTooltip('Reset world map'));
       await tester.pumpAndSettle();
-      expect(viewport.value.getMaxScaleOnAxis(), 1);
+      expect(camera.camera.zoom, closeTo(overview, 0.000001));
       await tester.pumpWidget(const SizedBox());
     },
   );

@@ -37,6 +37,34 @@
           "uplinkMode": "DATA-FM"
         }
       ]
+    },
+    {
+      "noradId": 59112,
+      "name": "SONATE-2 APRS",
+      "downlinkHz": 145825000,
+      "uplinkHz": 145825000,
+      "downlinkMode": "DATA-FM",
+      "uplinkMode": "DATA-FM",
+      "alternatives": [
+        {
+          "id": "cw-beacon",
+          "name": "SONATE-2 CW beacon",
+          "downlinkHz": 145840000,
+          "downlinkMode": "CW"
+        },
+        {
+          "id": "sstv",
+          "name": "SONATE-2 SSTV",
+          "downlinkHz": 145880000,
+          "downlinkMode": "FM"
+        },
+        {
+          "id": "gmsk-telemetry",
+          "name": "SONATE-2 9k6 GMSK telemetry",
+          "downlinkHz": 437025000,
+          "downlinkMode": "GMSK"
+        }
+      ]
     }
   ]
 }

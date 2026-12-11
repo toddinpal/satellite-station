@@ -1,0 +1,68 @@
+name: Release packages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2022
+            platform: windows
+            arch: x64
+          - runner: ubuntu-24.04
+            platform: linux
+            arch: x64
+          - runner: macos-15
+            platform: macos
+            arch: arm64
+          - runner: macos-15-intel
+            platform: macos
+            arch: x64
+    runs-on: ${{ matrix.runner }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-dotnet@v4
+        if: matrix.platform == 'windows'
+        with:
+          dotnet-version: '8.0.x'
+      - name: Install Linux build dependencies
+        if: matrix.platform == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev libstdc++-12-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          cache: true
+          architecture: ${{ matrix.arch }
+      - run: npm ci
+      - run: npm run build
+      - run: node --test
+        if: matrix.platform == 'linux'
+      - run: flutter pub get --enforce-lockfile
+        working-directory: desktop
+      - run: |
+          flutter analyze
+          flutter test
+        if: matrix.platform == 'linux'
+        working-directory: desktop
+      - run: flutter build ${{ matrix.platform } --release --no-pub
+        working-directory: desktop
+      - run: node release/package-desktop.mjs release-output
+      - uses: actions/upload-artifact@v4
+        with:
+          name: satellite-station-${{ matrix.platform }-${{ matrix.arch }
+          path: |
+            release-output/*.zip
+            release-output/*.tar.gz
+          if-no-files-found: error

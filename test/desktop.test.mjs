@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import * as nodeModule from "node:module";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -10,8 +11,25 @@ import { test } from "node:test";
 import { readCablePosition, writeCablePosition } from "../dist/cable-state.js";
 import { readLiveProfile } from "../dist/profile.js";
 
-test("desktop engine loads station data and cancels a replay cleanly", { timeout: 5000 }, async (t) => {
-  const child = spawn(process.execPath, ["dist/desktop.js", "profiles/station-example.json"], {
+test("desktop engine reports and refreshes Keps during a replay", { timeout: 5000 }, async (t) => {
+  const bootstrap = `
+    import { setTimeout as delay } from "node:timers/promises";
+    import { OrbitSource } from ${JSON.stringify(import.meta.resolve("../dist/orbits.js"))};
+    const timing = (minute) => ({
+      downloadedAtMs: Date.parse("2026-12-05T18:" + minute + ":00Z"),
+      refreshAtMs: Date.parse("2026-12-05T20:" + minute + ":00Z"),
+    });
+    let saved = timing("00");
+    OrbitSource.prototype.catalogTiming = async () => saved;
+    OrbitSource.prototype.refreshCatalog = async function (signal, automatic) {
+      if (!automatic) throw new Error("Expected automatic refresh");
+      await delay(300, undefined, { signal });
+      saved = timing("01");
+      this.onCatalogDownload?.(saved);
+    };
+  `;
+  const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(bootstrap)}`,
+    "dist/desktop.js", "profiles/station-example.json"], {
     stdio: ["pipe", "pipe", "pipe"],
   });
   const exited = once(child, "close");
@@ -27,25 +45,47 @@ test("desktop engine loads station data and cancels a replay cleanly", { timeout
   assert.ok(Math.abs(ready.location.longitudeDeg + 104.9903) < 1e-9);
   assert.equal(ready.location.grid, "DM79MR");
 
+  child.stdin.write('{"command":"orbitStatus"}\n');
+  assert.deepEqual(await next(), { type: "orbitStatus", provider: "AMSAT",
+    downloadedAt: "2026-12-05T18:00:00.000Z", refreshAt: "2026-12-05T20:00:00.000Z" });
   child.stdin.write('{"command":"replay"}\n');
   const phase = await next();
   assert.equal(phase.phase, "replaying");
   const sample = await next();
   assert.equal(sample.type, "sample");
+  assert.ok(sample.rangeKm > 300 && sample.rangeKm < 3000);
   assert.ok(sample.rxHz > 437800000);
   assert.ok(sample.txHz < 145990000);
 
+  child.stdin.write('{"command":"refreshKeps","requestId":4,"automatic":true}\n');
+  let samplesDuringRefresh = 0;
+  let download;
+  for (;;) {
+    const event = await next();
+    if (event.type === "sample") samplesDuringRefresh += 1;
+    if (event.type === "orbitStatus") download = event;
+    if (event.type === "kepsRefresh") {
+      assert.deepEqual(event, { type: "kepsRefresh", provider: "AMSAT", requestId: 4 });
+      break;
+    }
+  }
+  assert.deepEqual(download, { type: "orbitStatus", provider: "AMSAT",
+    downloadedAt: "2026-12-05T18:01:00.000Z", refreshAt: "2026-12-05T20:01:00.000Z" });
+  assert.ok(samplesDuringRefresh > 0);
   child.stdin.end('{"command":"stop"}\n');
   assert.deepEqual(await next(), { type: "done", stopped: true });
   assert.equal((await exited)[0], 0);
 });
 
-test("desktop reports the physical rotator position without sending movement commands", { timeout: 7000 }, async (t) => {
+test("desktop reports the rotator model and position without sending movement commands", { timeout: 7000 }, async (t) => {
   const commands = [];
+  let azimuth = 44;
   const server = createServer((socket) => {
     createInterface({ input: socket }).on("line", (line) => {
       commands.push(line);
-      socket.write(`get_pos:\nAzimuth: ${44 + commands.length}\nElevation: 20\nRPRT 0\n`);
+      socket.write(line === "+\\dump_caps"
+        ? "Caps dump for model: 603\nModel name: GS-232B\nRPRT 0\n"
+        : `get_pos:\nAzimuth: ${++azimuth}\nElevation: 20\nRPRT 0\n`);
     });
   });
   server.listen(0, "127.0.0.1");
@@ -61,16 +101,17 @@ test("desktop reports the physical rotator position without sending movement com
   const next = async () => JSON.parse((await lines.next()).value);
   assert.equal((await next()).type, "ready");
   child.stdin.write(`${JSON.stringify({ command: "monitorRotator", requestId: 7,
-    rotator: `127.0.0.1:${server.address().port}` })}\n`);
+    rotator: `127.0.0.1:${server.address().port}`, includeModel: true })}\n`);
   for (const azimuthDeg of [45, 46]) {
-    assert.deepEqual(await next(), { type: "rotatorPosition", requestId: 7, azimuthDeg, elevationDeg: 20 });
+    assert.deepEqual(await next(), { type: "rotatorPosition", requestId: 7, azimuthDeg, elevationDeg: 20,
+      model: "GS-232B", modelId: 603 });
   }
   child.stdin.end();
   assert.equal((await exited)[0], 0);
-  assert.deepEqual(commands, ["+p", "+p"]);
+  assert.deepEqual(commands, ["+\\dump_caps", "+p", "+p"]);
 });
 
-test("desktop saves display settings and restores signed cable rotation only after confirmation", { timeout: 8000 }, async (t) => {
+test("desktop remembers display and rotator preferences while requiring cable confirmation", { timeout: 8000 }, async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "satellite-cable-restart-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const profilePath = join(dir, "restart-station.json");
@@ -110,13 +151,23 @@ test("desktop saves display settings and restores signed cable rotation only aft
   const first = start();
   const defaults = (await first.next()).settings.preferences;
   assert.deepEqual(defaults.mapLayers, ["footprint"]);
+  assert.equal(defaults.basemap, "openStreetMap");
+  assert.deepEqual(defaults.mapView, {
+    projection: "mercator", details: ["track", "arrows", "labels"], nightOpacity: 0.56,
+    cityLightIntensity: 0.75,
+  });
   assert.equal(defaults.heardOnly, false);
   assert.equal(defaults.heardHours, 24);
+  assert.equal(defaults.useRotator, false);
   first.send({ command: "monitorRotator", requestId: 1, rotator });
   const offer = await first.next();
   assert.equal(offer.savedCable.cableOffsetDeg, -30);
   assert.equal(offer.cableWrap.cableOffsetDeg, undefined);
-  first.send({ command: "saveDisplayPreferences", plot: "world", mapLayers: ["grid", "sun"], heardOnly: true, heardHours: 48 });
+  const mapView = { projection: "equalArea", details: ["rings", "labels"],
+    nightOpacity: 0.35, cityLightIntensity: 0.45 };
+  first.send({ command: "saveDisplayPreferences", plot: "world", mapLayers: ["grid", "sun", "cityLights"],
+    basemap: "basic", mapView, heardOnly: true, heardHours: 48 });
+  first.send({ command: "saveRotatorPreference", useRotator: true });
   first.send({ command: "restoreCablePosition", rotator, accept: true });
   const restored = await first.next();
   assert.equal(restored.type, "cableWrap");
@@ -128,18 +179,131 @@ test("desktop saves display settings and restores signed cable rotation only aft
   const second = start();
   const ready = await second.next();
   assert.equal(ready.settings.preferences.plot, "world");
-  assert.deepEqual(ready.settings.preferences.mapLayers, ["grid", "sun"]);
+  assert.deepEqual(ready.settings.preferences.mapLayers, ["grid", "sun", "cityLights"]);
+  assert.equal(ready.settings.preferences.basemap, "basic");
+  assert.deepEqual(ready.settings.preferences.mapView, mapView);
   assert.equal(ready.settings.preferences.heardOnly, true);
   assert.equal(ready.settings.preferences.heardHours, 48);
+  assert.equal(ready.settings.preferences.useRotator, true);
   second.send({ command: "monitorRotator", requestId: 1, rotator });
   assert.equal((await second.next()).savedCable.cableOffsetDeg, -30);
   azimuth = 325;
   second.send({ command: "restoreCablePosition", rotator, accept: true });
   assert.match((await second.next()).message, /changed since the saved readback/);
+  second.send({ command: "saveRotatorPreference", useRotator: false });
   await second.close();
   assert.equal(await readCablePosition(checkpointPath), undefined);
+  const third = start();
+  assert.equal((await third.next()).settings.preferences.useRotator, false);
+  await third.close();
   assert.ok(commands.every((command) => command === "+p"));
 });
+
+test("desktop restores the cable offset after rotctld restarts with matching readbacks",
+  { timeout: 12_000, skip: !nodeModule.registerHooks }, async (t) => {
+    const dir = await mkdtemp(join(tmpdir(), "birddial-rotctld-check-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const profilePath = join(dir, "rotator-check.json");
+    const sockets = new Set();
+    const commands = [];
+    let position = { azimuthDeg: 330, elevationDeg: 8 };
+    let nextPosition = position;
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.once("close", () => sockets.delete(socket));
+      createInterface({ input: socket }).on("line", (line) => {
+        if (line === "simulate-restart") {
+          for (const client of sockets) if (client !== socket) client.destroy();
+          position = nextPosition;
+          socket.end("restarted\n");
+          return;
+        }
+        commands.push(line);
+        socket.write("get_pos:\nAzimuth: " + position.azimuthDeg +
+          "\nElevation: " + position.elevationDeg + "\nRPRT 0\n");
+      });
+    });
+    t.after(() => { for (const socket of sockets) socket.destroy(); server.close(); });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const address = { host: "127.0.0.1", port: server.address().port };
+    const rotator = address.host + ":" + address.port;
+    const station = JSON.parse(await readFile("profiles/station-example.json", "utf8"));
+    station.rotator.cableWrap = { neutralAzimuthDeg: 0, clockwiseDeg: 180, counterclockwiseDeg: 180 };
+    station.preferences = { rotatorAddress: rotator };
+    await writeFile(profilePath, JSON.stringify(station));
+    const configuration = JSON.stringify({ address, limits: (await readLiveProfile(profilePath)).rotator });
+    await writeCablePosition(profilePath + ".cable-state.json", { version: 1, configuration,
+      ...position, cableOffsetDeg: -30, recordedAt: Date.now() });
+
+    const daemonsModule = import.meta.resolve("../dist/hamlib-daemons.js");
+    const simulatedDaemon = `
+      export { hamlibChoices, HamlibStartupError, probeHamlibPort, startHamlibDaemon }
+        from ${JSON.stringify(daemonsModule + "?original")};
+      import { createConnection } from "node:net";
+      export function restartHamlibDaemon(kind, _settings, endpoint) {
+        if (kind !== "rotctld") throw new Error("Unexpected daemon in test.");
+        return new Promise((resolve, reject) => {
+          const socket = createConnection(endpoint, () => socket.write("simulate-restart\\n"));
+          socket.on("error", reject);
+          socket.on("end", () => resolve("restarted"));
+          socket.resume();
+        });
+      }
+    `;
+    const bootstrap = `
+      import { registerHooks } from "node:module";
+      registerHooks({
+        load(url, context, load) {
+          if (url !== ${JSON.stringify(daemonsModule)}) return load(url, context);
+          return { shortCircuit: true, format: "module", source: ${JSON.stringify(simulatedDaemon)} };
+        },
+      });
+      process.argv.splice(1, 0, "desktop.js");
+      await import(${JSON.stringify(import.meta.resolve("../dist/desktop.js"))});
+    `;
+    const child = spawn(process.execPath, ["--input-type=module", "-e", bootstrap, profilePath, "--start-hamlib"],
+      { stdio: ["pipe", "pipe", "inherit"] });
+    t.after(() => { if (child.exitCode === null) child.kill(); });
+    const out = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+    const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
+    async function until(matches) {
+      for (;;) {
+        const line = await out.next();
+        assert.equal(line.done, false, "the desktop engine exited before the expected event");
+        const event = JSON.parse(line.value);
+        if (matches(event)) return event;
+      }
+    }
+
+    await until((event) => event.type === "ready");
+    send({ command: "monitorRotator", requestId: 1, rotator });
+    await until((event) => event.savedCable);
+    send({ command: "restoreCablePosition", rotator, accept: true });
+    assert.equal((await until((event) => event.type === "cableWrap")).cableWrap.cableOffsetDeg, -30);
+
+    send({ command: "restartHamlib", daemon: "rotctld" });
+    assert.equal((await until((event) => event.type === "cableWrap")).cableWrap.cableOffsetDeg, -30);
+    assert.equal((await until((event) => event.type === "hamlibStartup")).status, "restarted");
+    const reconnected = await until((event) => event.type === "rotatorPosition" && event.azimuthDeg === 330);
+    assert.equal(reconnected.cableWrap.cableOffsetDeg, -30);
+    send({ command: "monitorRotator", requestId: 2, rotator });
+    assert.equal((await until((event) => event.type === "rotatorPosition" &&
+      event.requestId === 2)).cableWrap.cableOffsetDeg, -30);
+
+    nextPosition = { ...position, elevationDeg: 14 };
+    send({ command: "restartHamlib", daemon: "rotctld" });
+    const changed = await until((event) => event.type === "cableWrap");
+    assert.equal(changed.cableWrap.cableOffsetDeg, undefined);
+    assert.match(changed.cableWrap.message, /Confirm the antenna/);
+    assert.equal((await until((event) => event.type === "hamlibStartup")).status, "restarted");
+    assert.equal((await until((event) => event.type === "rotatorPosition" &&
+      event.elevationDeg === 14)).cableWrap.cableOffsetDeg, undefined);
+    const exited = once(child, "exit");
+    child.stdin.end();
+    assert.equal((await exited)[0], 0);
+    assert.ok(commands.length >= 6 && commands.every((command) => command === "+p"));
+  });
 
 test("desktop previews upcoming satellites below the horizon", { timeout: 7500 }, async (t) => {
   const bootstrap = `
@@ -152,7 +316,7 @@ test("desktop previews upcoming satellites below the horizon", { timeout: 7500 }
     const offset = time - now();
     Date.now = () => now() + offset;
     OrbitSource.prototype.satellite = async () => ({ orbit: profile.orbit, name: profile.name,
-      epochMs: time, refreshAtMs: time + 60000 });
+      source: "AMSAT", epochMs: time, refreshAtMs: time + 60000 });
   `;
   const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(bootstrap)}`,
     "dist/desktop.js", "profiles/station-example.json"], { stdio: ["pipe", "pipe", "pipe"] });
@@ -167,6 +331,9 @@ test("desktop previews upcoming satellites below the horizon", { timeout: 7500 }
   const second = await next();
   assert.equal(first.type, "preview");
   assert.equal(first.requestId, 4);
+  assert.equal(first.elements.source, "AMSAT");
+  assert.ok(Date.parse(first.elements.epoch) <= Date.parse(first.at));
+  assert.deepEqual(second.elements, first.elements);
   assert.ok(first.elevationDeg < 0);
   assert.equal(first.rxDopplerHz, first.rxHz - 437800000);
   assert.ok(Date.parse(first.pass.aosAt) > Date.parse(first.at));
@@ -194,7 +361,7 @@ const liveBootstrap = `
   const offset = time - now();
   Date.now = () => now() + offset;
   OrbitSource.prototype.satellite = async () => ({ orbit: profile.orbit, name: profile.name,
-    epochMs: time, refreshAtMs: time + 60000 });
+    source: "CelesTrak", epochMs: time, refreshAtMs: time + 60000 });
 `;
 
 test("Track Live programs receive CAT while the satellite is still below the horizon", { timeout: 8_000 }, async (t) => {
@@ -219,7 +386,9 @@ test("Track Live programs receive CAT while the satellite is still below the hor
   assert.equal((await next()).type, "ready");
   child.stdin.write(JSON.stringify({ command: "live", noradId: 25544, presetId: "aprs-uhf",
     rig: `127.0.0.1:${server.address().port}`, vfo: "VFOA" }) + "\n");
-  assert.equal((await next()).phase, "waiting");
+  const plan = await next();
+  assert.equal(plan.phase, "waiting");
+  assert.deepEqual(plan.pass.elements, { source: "CelesTrak", epoch: plan.epoch });
   const sample = await next();
   assert.equal(sample.beforeAos, true);
   assert.ok(sample.elevationDeg < 0);
@@ -378,6 +547,146 @@ test("desktop FT-991 CAT applies FM and resumes during the same pass after the H
   child.stdin.end('{"command":"stop"}\n');
   await nextMatching((event) => event.type === "done");
   assert.equal((await exited)[0], 0);
+});
+
+test("desktop FT-991 Split CAT resumes after a transmit-status timeout without keying or resetting split", { timeout: 20000 }, async (t) => {
+  const commands = [];
+  const frequencies = { VFOA: 437_800_000, VFOB: 145_990_000 };
+  let split = false;
+  let timedOut = false;
+  let connections = 0;
+  let resumedStatus = false;
+  const server = createServer((socket) => {
+    const connection = ++connections;
+    createInterface({ input: socket }).on("line", (line) => {
+      commands.push({ connection, line });
+      const [verb, vfo, value] = line.split(" ");
+      let reply = "RPRT 0";
+      if (line === "\\chk_vfo") reply = "1";
+      else if (line === "+\\get_info") reply = "Info: FT-991\nRPRT 0";
+      else if (line === "+\\dump_caps") {
+        reply = "Model name: FT-991\nVFO list: VFOA VFOB\nHas targetable VFO: Y\nCan set Split VFO: Y\nCan get Split VFO: Y\nRPRT 0";
+      } else if (line === "+\\send_raw ; TX;") {
+        if (split && connection === 1 && !timedOut) {
+          timedOut = true;
+          return;
+        }
+        const transmitting = connection === 2 && !resumedStatus;
+        if (connection === 2) resumedStatus = true;
+        reply = `Send raw answer: TX${Number(transmitting)};\nRPRT 0`;
+      } else if (line === "+\\send_raw ; FT;") reply = `Send raw answer: FT${Number(split)};\nRPRT 0`;
+      else if (line === "+\\send_raw ; EX074;") reply = "Send raw answer: EX0740;\nRPRT 0";
+      else if (line === "+\\send_raw ; IF;" || line === "+\\send_raw ; OI;") {
+        const register = line.slice(-3, -1);
+        const hz = String(frequencies[register === "IF" ? "VFOA" : "VFOB"]).padStart(9, "0");
+        reply = `Send raw answer: ${register}004${hz}+000000400000;\nRPRT 0`;
+      } else if (line === "+v") reply = "VFO: VFOA\nRPRT 0";
+      else if (verb === "+s") reply = `Split: ${Number(split)}\nTX VFO: ${split ? "VFOB" : "VFOA"}\nRPRT 0`;
+      else if (verb === "+m") reply = "Mode: FM\nPassband: 0\nRPRT 0";
+      else if (verb === "+f") reply = `Frequency: ${frequencies[vfo]}\nRPRT 0`;
+      else if (verb === "F") frequencies[vfo] = Number(value);
+      else if (verb === "S") split = value === "1";
+      else reply = "RPRT -1";
+      socket.write(`${reply}\n`);
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => server.close());
+  const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(liveBootstrap)}`,
+    "dist/desktop.js", "profiles/station-example.json", "--start-hamlib"], { stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(child, "close");
+  t.after(() => { if (child.exitCode === null) child.kill(); });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function nextMatching(predicate) {
+    for (;;) {
+      const { value, done } = await lines.next();
+      assert.equal(done, false);
+      const event = JSON.parse(value);
+      if (predicate(event)) return event;
+    }
+  }
+  await nextMatching((event) => event.type === "ready");
+  child.stdin.write(JSON.stringify({ command: "live", noradId: 25544, vfo: "VFOA", splitCat: true,
+    txUpdateIntervalSeconds: 120, rig: `127.0.0.1:${server.address().port}` }) + "\n");
+  const initial = await nextMatching((event) => event.type === "sample" && event.catTx !== undefined);
+  await nextMatching((event) => event.type === "notice" && /timed out responding.*Retrying during the pass/.test(event.message));
+  await nextMatching((event) => event.type === "sample" && event.catPaused);
+  await nextMatching((event) => event.type === "notice" && /Split CAT reconnected/.test(event.message));
+  const resumed = await nextMatching((event) => event.type === "sample" && event.catTx !== undefined);
+  assert.equal(resumed.cat, resumed.rxHz);
+  assert.equal(resumed.catTx, initial.catTx);
+  assert.equal(connections, 2);
+  const reconnectCommands = commands.filter(({ connection }) => connection === 2).map(({ line }) => line);
+  const firstStatus = reconnectCommands.indexOf("+\\send_raw ; TX;");
+  assert.ok(firstStatus >= 0);
+  assert.equal(reconnectCommands[firstStatus + 1], "+\\send_raw ; TX;");
+  assert.ok(reconnectCommands.every((line) => !/^(?:F VFOB |M |S |V )/.test(line)));
+  child.stdin.end('{"command":"stop"}\n');
+  await nextMatching((event) => event.type === "done");
+  assert.equal((await exited)[0], 0);
+  assert.equal(split, false);
+  assert.deepEqual(commands.map(({ line }) => line).filter((line) => line.startsWith("S ")),
+    ["S VFOA 1 VFOB", "S VFOA 0 VFOA"]);
+  assert.ok(commands.every(({ line }) => !/^(?:T |\\set_ptt)/.test(line)));
+});
+
+test("desktop Return Home at LOS stops tracking before homing and respects Stop pass", { timeout: 20000 }, async (t) => {
+  for (const stopEarly of [false, true]) {
+    await t.test(stopEarly ? "manual stop leaves the antenna in place" : "normal LOS returns the antenna home", async (t) => {
+      const directory = await mkdtemp(join(tmpdir(), "satellite-home-after-pass-"));
+      t.after(() => rm(directory, { recursive: true, force: true }));
+      const stationPath = join(directory, "station-fixture.json");
+      const station = JSON.parse(await readFile("profiles/station-example.json", "utf8"));
+      station.preferences = { ...station.preferences, homeAfterPass: true };
+      await writeFile(stationPath, JSON.stringify(station));
+
+      let position = [150, 12];
+      const operations = [];
+      const server = createServer((socket) => {
+        createInterface({ input: socket }).on("line", (line) => {
+          if (line === "+p") {
+            socket.write(`Azimuth: ${position[0]}\nElevation: ${position[1]}\nRPRT 0\n`);
+            return;
+          }
+          operations.push(line);
+          if (line.startsWith("P ")) position = line.slice(2).split(" ").map(Number);
+          socket.write("RPRT 0\n");
+        });
+      });
+      server.listen(0, "127.0.0.1");
+      await once(server, "listening");
+      t.after(() => server.close());
+      const nearLos = liveBootstrap.replace(".startMs + 10000", ".endMs - 4500");
+      const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(nearLos)}`,
+        "dist/desktop.js", stationPath, "--start-hamlib"], { stdio: ["pipe", "pipe", "pipe"] });
+      const exited = once(child, "close");
+      t.after(() => { if (child.exitCode === null) child.kill(); });
+      const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+      assert.equal(JSON.parse((await lines.next()).value).settings.preferences.homeAfterPass, true);
+      child.stdin.write(JSON.stringify({ command: "live", noradId: 25544,
+        rotator: `127.0.0.1:${server.address().port}` }) + "\n");
+      const events = [];
+      for (;;) {
+        const { value, done } = await lines.next();
+        assert.equal(done, false);
+        const event = JSON.parse(value);
+        events.push(event);
+        if (event.type === "done") break;
+        if (stopEarly && event.type === "sample" && event.mount) child.stdin.write('{"command":"stop"}\n');
+      }
+      child.stdin.end();
+      assert.equal((await exited)[0], 0);
+      assert.equal(events.at(-1).stopped, stopEarly);
+      assert.equal(events.some((event) => event.type === "rotatorHoming"), !stopEarly);
+      assert.ok(operations[0].startsWith("P "));
+      if (stopEarly) assert.equal(operations.includes("P 0 0"), false);
+      else {
+        assert.deepEqual(operations.slice(-3), ["S", "P 0 0", "S"]);
+        assert.equal(events.find((event) => event.type === "rotatorHome")?.atHome, true);
+      }
+    });
+  }
 });
 
 test("desktop Home confirms the cable side and rejects a changed mount position", { timeout: 10000 }, async (t) => {
