@@ -17,13 +17,13 @@ Track amateur satellites, predict passes, and tune or point a Hamlib-equipped st
 
 ## In this manual
 
-- [Set up the desktop station](#desktop)
-- [Find and follow a pass](#passes)
-- [Operate the radio](#radio)
-- [Operate the antenna rotator](#rotator)
-- [Use the maps](#maps)
-- [Use Android over Wi-Fi](#android)
-- [Troubleshoot the station](#troubleshooting)
+- [Set up the desktop station](#set-up-the-desktop-station)
+- [Find and follow a pass](#find-and-follow-a-pass)
+- [Operate the radio](#operate-the-radio)
+- [Operate the antenna rotator](#operate-the-antenna-rotator)
+- [Use the maps](#use-the-maps)
+- [Use Android over Wi-Fi](#use-android-over-wi-fi)
+- [Troubleshoot the station](#troubleshoot-the-station)
 
 <!-- page -->
 
