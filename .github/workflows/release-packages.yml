@@ -35,6 +35,12 @@ jobs:
         if: matrix.platform == 'windows'
         with:
           dotnet-version: '8.0.x'
+      - name: Install unzip on Windows
+        if: matrix.platform == 'windows'
+        run: |
+          choco install unzip --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Join-Path $env:ChocolateyInstall 'bin' >> $env:GITHUB_PATH
       - name: Install Linux build dependencies
         if: matrix.platform == 'linux'
         run: |
