@@ -24,7 +24,7 @@ jobs:
           - runner: macos-15-intel
             platform: macos
             arch: x64
-    runs-on: ${{ matrix.runner }
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -44,7 +44,7 @@ jobs:
         with:
           flutter-version: '3.50.1'
           cache: true
-          architecture: ${{ matrix.arch }
+          architecture: ${{ matrix.arch }}
       - run: npm ci
       - run: npm run build
       - run: node --test
@@ -56,12 +56,12 @@ jobs:
           flutter test
         if: matrix.platform == 'linux'
         working-directory: desktop
-      - run: flutter build ${{ matrix.platform } --release --no-pub
+      - run: flutter build ${{ matrix.platform }} --release --no-pub
         working-directory: desktop
       - run: node release/package-desktop.mjs release-output
       - uses: actions/upload-artifact@v4
         with:
-          name: satellite-station-${{ matrix.platform }-${{ matrix.arch }
+          name: satellite-station-${{ matrix.platform }}-${{ matrix.arch }}
           path: |
             release-output/*.zip
             release-output/*.tar.gz
