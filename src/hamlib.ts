@@ -59,11 +59,16 @@ function connectionModel(caps: string[], daemon: "rigctld" | "rotctld", expected
 }
 
 export async function requirePttDisabled(endpoint: HamlibEndpoint): Promise<void> {
+  return requirePttMode(endpoint, "None");
+}
+
+export async function requirePttMode(endpoint: HamlibEndpoint, mode: "None" | "Rig"): Promise<void> {
   const connection = await HamlibConnection.connect(endpoint, "rigctld");
   try {
     const reply = await connection.extended("\\dump_caps", 64 * 1024);
-    if (reply.at(-1) !== "RPRT 0" || !reply.some((line) => /^PTT type:\s*None$/i.test(line))) {
-      throw new Error("Mobile CAT requires rigctld to report PTT type None.");
+    if (reply.at(-1) !== "RPRT 0" ||
+        !reply.some((line) => line.split(":")[0] === "PTT type" && line.split(":")[1]?.trim().toLowerCase() === mode.toLowerCase())) {
+      throw new Error("Mobile CAT requires rigctld to report PTT type " + mode + ".");
     }
   } finally {
     connection.close();
@@ -199,6 +204,7 @@ export class HamlibReceiver {
     txHz?: number;
     txUpdatedAt?: number;
   };
+  private remoteVoice?: { keySent: boolean; restore: Array<readonly [string, string]> };
 
   private constructor(private connection: HamlibConnection, private readonly vfo: ReceiveVfo) {}
 
@@ -470,6 +476,72 @@ export class HamlibReceiver {
     const frequency = reply.find((line) => /^Frequency:\s*\d+$/.test(line));
     if (reply.at(-1) !== "RPRT 0" || !frequency) throw new Error(`Could not read the frequency on ${vfo}.`);
     return Number(frequency.split(":")[1]);
+  }
+
+  get canRemoteVoicePtt() {
+    return this.addressedSplit?.ready === true && this.addressedSplit.txHz !== undefined;
+  }
+
+  async beginRemoteVoice(mode: string, signal: AbortSignal): Promise<void> {
+    const state = this.addressedSplit;
+    if (!state?.ready || state.txHz === undefined || this.remoteVoice) {
+      throw new Error("Wait for verified split CAT before transmitting.");
+    }
+    const split = await this.readAddressedSplit(this.vfo);
+    if (!split.enabled || split.txVfo !== state.txVfo ||
+        await this.readAddressedFrequency(state.txVfo) !== state.txHz ||
+        !await this.addressedRadioReceiving(state.ft991)) {
+      throw new Error("The radio did not confirm the programmed uplink and receive state.");
+    }
+    signal.throwIfAborted();
+    const voice: NonNullable<HamlibReceiver["remoteVoice"]> = { keySent: false, restore: [] };
+    this.remoteVoice = voice;
+    if (state.ft991 && /^(FM|FMN|FM-N)$/.test(mode)) {
+      for (const [menu, value] of [["EX077", "1"], ["EX074", "1"]] as const) {
+        const previous = await this.readFt991Setting(menu);
+        if (previous !== value) {
+          voice.restore.push([menu, previous]);
+          await this.setFt991Setting(menu, value, signal);
+        }
+      }
+    }
+    signal.throwIfAborted();
+    voice.keySent = true;
+    if (await this.connection.line("T " + this.vfo + " 1") !== "RPRT 0" ||
+        await this.addressedRadioReceiving(state.ft991)) {
+      throw new Error("The radio did not confirm PTT.");
+    }
+  }
+
+  async endRemoteVoice(endpoint: HamlibEndpoint): Promise<void> {
+    const voice = this.remoteVoice;
+    if (!voice) return;
+    const ft991 = this.addressedSplit?.ft991 === true;
+    const release = async (radio: HamlibReceiver) => {
+      if (voice.keySent) {
+        if (await radio.connection.line("T " + this.vfo + " 0") !== "RPRT 0" ||
+            !await radio.addressedRadioReceiving(ft991)) {
+          throw new Error("The radio did not confirm release of PTT.");
+        }
+        voice.keySent = false;
+      }
+      while (voice.restore.length) {
+        const [menu, value] = voice.restore.at(-1)!;
+        await radio.setFt991Setting(menu, value);
+        voice.restore.pop();
+      }
+    };
+    try {
+      await release(this);
+    } catch {
+      const retry = await HamlibReceiver.connect(endpoint.host, endpoint.port, this.vfo);
+      try {
+        await release(retry);
+      } finally {
+        retry.close();
+      }
+    }
+    this.remoteVoice = undefined;
   }
 
   async tuneSplit(rxHz: number, txHz: number, downMode?: string, upMode?: string, signal?: AbortSignal) {

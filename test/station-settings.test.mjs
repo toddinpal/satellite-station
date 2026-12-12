@@ -94,6 +94,14 @@ test("grid settings use the center while retaining station height", async (t) =>
   await assert.rejects(saveStationSettings(path, { observer: { grid: "DM79ZZ" } }), /valid .*Maidenhead/);
 });
 
+test("an observer on a grid boundary keeps the same locator after saving and reopening", async (t) => {
+  const path = await fixture(t);
+  const observer = { latitudeDeg: 0, longitudeDeg: -127 };
+  const location = { ...observer, grid: "CJ60MA" };
+  assert.deepEqual((await saveStationSettings(path, { observer })).location, location);
+  assert.deepEqual((await loadStationSettings(path)).location, location);
+});
+
 test("a missing port starts both configured Hamlib executables with the expected options", {
   skip: process.platform === "win32" && "fixture uses a POSIX executable script",
 }, async (t) => {

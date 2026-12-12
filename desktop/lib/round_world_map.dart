@@ -60,6 +60,7 @@ class RoundWorldMap extends StatefulWidget {
     required this.moon,
     required this.track,
     this.cityLights,
+    this.touch = false,
   });
 
   final MapView view;
@@ -73,6 +74,7 @@ class RoundWorldMap extends StatefulWidget {
   final WorldPoint? moon;
   final List<dynamic> track;
   final ui.Image? cityLights;
+  final bool touch;
 
   @override
   State<RoundWorldMap> createState() => _RoundWorldMapState();
@@ -290,26 +292,36 @@ class _RoundWorldMapState extends State<RoundWorldMap> {
                   ),
                 ),
                 Positioned(
+                  left: widget.touch ? 5 : null,
                   right: 5,
                   top: 5,
-                  child: WorldMapControls(
-                    scale: zoom,
-                    onZoomIn: () => _place(
-                      size,
-                      _viewport.toScene(center),
-                      math.min(_maxZoom, zoom * 1.6),
+                  child: Align(
+                    alignment: Alignment.topRight,
+                    child: WorldMapControls(
+                      touch: widget.touch,
+                      scale: zoom,
+                      onZoomIn: () => _place(
+                        size,
+                        _viewport.toScene(center),
+                        math.min(_maxZoom, zoom * 1.6),
+                      ),
+                      onZoomOut: () => _place(
+                        size,
+                        _viewport.toScene(center),
+                        math.max(1.0, zoom / 1.6),
+                      ),
+                      onCenter: target == null
+                          ? null
+                          : () => _place(size, target, math.max(2.5, zoom)),
+                      onCenterObserver: () =>
+                          _place(size, center, math.max(2.5, zoom)),
+                      onReset: () => _viewport.value = Matrix4.identity(),
+                      onPan: (offset) => _place(
+                        size,
+                        _viewport.toScene(center + offset),
+                        zoom,
+                      ),
                     ),
-                    onZoomOut: () => _place(
-                      size,
-                      _viewport.toScene(center),
-                      math.max(1.0, zoom / 1.6),
-                    ),
-                    onCenter: target == null
-                        ? null
-                        : () => _place(size, target, math.max(2.5, zoom)),
-                    onCenterObserver: () =>
-                        _place(size, center, math.max(2.5, zoom)),
-                    onReset: () => _viewport.value = Matrix4.identity(),
                   ),
                 ),
               ],

@@ -94,7 +94,7 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Disconnect'), findsOneWidget);
+    expect(find.byTooltip('Disconnect from station'), findsOneWidget);
     expect(find.text('Scan station QR code'), findsNothing);
     await tester.pumpWidget(const SizedBox.shrink());
   });

@@ -1,3 +1,4 @@
+import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'amsat_status.dart';
@@ -15,6 +16,8 @@ class WorldMapControls extends StatelessWidget {
     required this.scale,
     this.onCenter,
     this.onCenterObserver,
+    this.touch = false,
+    this.onPan,
     required this.onReset,
   });
 
@@ -24,49 +27,77 @@ class WorldMapControls extends StatelessWidget {
   final VoidCallback? onCenter;
   final VoidCallback? onCenterObserver;
   final VoidCallback onReset;
+  final bool touch;
+  final ValueChanged<Offset>? onPan;
 
   @override
-  Widget build(BuildContext context) => DecoratedBox(
-    decoration: BoxDecoration(
-      color: const Color(0xE0101820),
-      borderRadius: BorderRadius.circular(4),
-    ),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Padding(
-          padding: const EdgeInsets.only(left: 6, right: 2),
-          child: Tooltip(
-            message: 'Scroll to zoom · Drag to pan',
-            child: Text(
-              '${(scale * 100).round()}%',
-              style: const TextStyle(
-                color: Colors.white,
-                fontSize: 10,
-                fontWeight: FontWeight.w600,
+  Widget build(BuildContext context) {
+    final target = touch ? 48.0 : 34.0;
+    final controls = DecoratedBox(
+      decoration: BoxDecoration(
+        color: const Color(0xE0101820),
+        borderRadius: BorderRadius.circular(4),
+      ),
+      child: Wrap(
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 6, right: 2),
+            child: Tooltip(
+              message: 'Scroll to zoom · Drag to pan',
+              child: Text(
+                '${(scale * 100).round()}%',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 12,
+                  fontWeight: FontWeight.w600,
+                ),
               ),
             ),
           ),
-        ),
-        for (final (icon, label, action) in [
-          (Icons.remove, 'Zoom out', scale > 1.001 ? onZoomOut : null),
-          (Icons.add, 'Zoom in', scale < 11.999 ? onZoomIn : null),
-          (Icons.my_location, 'Center on satellite', onCenter),
-          (Icons.place, 'Center on observer', onCenterObserver),
-          (Icons.public, 'Reset world map', onReset),
-        ])
-          IconButton(
-            constraints: const BoxConstraints.tightFor(width: 30, height: 29),
-            padding: EdgeInsets.zero,
-            iconSize: 16,
-            color: Colors.white,
-            tooltip: label,
-            onPressed: action,
-            icon: Icon(icon),
-          ),
-      ],
-    ),
-  );
+          for (final (icon, label, action) in [
+            (Icons.remove, 'Zoom out', scale > 1.001 ? onZoomOut : null),
+            (Icons.add, 'Zoom in', scale < 11.999 ? onZoomIn : null),
+            (Icons.my_location, 'Center on satellite', onCenter),
+            (Icons.place, 'Center on observer', onCenterObserver),
+            (Icons.public, 'Reset world map', onReset),
+          ])
+            IconButton(
+              constraints: BoxConstraints.tightFor(
+                width: target,
+                height: target,
+              ),
+              padding: EdgeInsets.zero,
+              iconSize: touch ? 21 : 18,
+              color: Colors.white,
+              tooltip: label,
+              onPressed: action,
+              icon: Icon(icon),
+            ),
+        ],
+      ),
+    );
+    return CallbackShortcuts(
+      bindings: {
+        if (scale < 11.999)
+          const SingleActivator(LogicalKeyboardKey.equal): onZoomIn,
+        if (scale > 1.001)
+          const SingleActivator(LogicalKeyboardKey.minus): onZoomOut,
+        const SingleActivator(LogicalKeyboardKey.home): onReset,
+        if (onPan case final pan?) ...{
+          const SingleActivator(LogicalKeyboardKey.arrowLeft): () =>
+              pan(const Offset(-48, 0)),
+          const SingleActivator(LogicalKeyboardKey.arrowRight): () =>
+              pan(const Offset(48, 0)),
+          const SingleActivator(LogicalKeyboardKey.arrowUp): () =>
+              pan(const Offset(0, -48)),
+          const SingleActivator(LogicalKeyboardKey.arrowDown): () =>
+              pan(const Offset(0, 48)),
+        },
+      },
+      child: Semantics(container: true, label: 'Map controls', child: controls),
+    );
+  }
 }
 
 class WorldPositionIcon extends StatelessWidget {

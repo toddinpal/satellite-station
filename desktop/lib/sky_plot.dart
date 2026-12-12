@@ -35,11 +35,13 @@ class SkyPlot extends StatelessWidget {
     required this.trail,
     required this.target,
     this.markers = const [],
+    this.markerTargetSize = 24,
   });
 
   final List<SkyPoint> trail;
   final SkyPoint? target;
   final List<SkyMarker> markers;
+  final double markerTargetSize;
 
   @override
   Widget build(BuildContext context) {
@@ -56,7 +58,7 @@ class SkyPlot extends StatelessWidget {
                 final size = constraints.biggest;
                 final radius = _plotRadius(size);
                 if (radius == 0) return plot;
-                const hitSize = 24.0;
+                final hitSize = markerTargetSize;
                 final spots = [
                   for (final marker in markers)
                     (

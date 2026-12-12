@@ -1,9 +1,40 @@
 import 'dart:async';
+import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:geolocator/geolocator.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'bridge.dart';
 import 'keplerian_sources.dart';
+
+Future<Position> _readDeviceLocation() async {
+  if (!await Geolocator.isLocationServiceEnabled()) {
+    if (defaultTargetPlatform == TargetPlatform.windows) {
+      throw StateError(
+        'Windows Location Services is off or the Geolocation Service is unavailable.',
+      );
+    }
+    throw StateError('Turn on Location Services in your device settings.');
+  }
+  var permission = defaultTargetPlatform == TargetPlatform.windows
+      ? await Geolocator.requestPermission()
+      : await Geolocator.checkPermission();
+  if (permission == LocationPermission.denied &&
+      defaultTargetPlatform != TargetPlatform.windows) {
+    permission = await Geolocator.requestPermission();
+  }
+  if (permission == LocationPermission.deniedForever ||
+      permission == LocationPermission.denied) {
+    throw StateError(
+      'Allow location access in your device settings, then try again.',
+    );
+  }
+  return Geolocator.getCurrentPosition(
+    locationSettings: const LocationSettings(timeLimit: Duration(seconds: 20)),
+  );
+}
 
 class StationSettingsDialog extends StatefulWidget {
   const StationSettingsDialog({
@@ -13,6 +44,7 @@ class StationSettingsDialog extends StatefulWidget {
     required this.connection,
     this.configureDaemon,
     this.remoteHardware = false,
+    this.remoteObserver = false,
     this.canRestartHamlib = false,
   });
 
@@ -21,6 +53,7 @@ class StationSettingsDialog extends StatefulWidget {
   final StationConnection connection;
   final String? configureDaemon;
   final bool remoteHardware;
+  final bool remoteObserver;
   final bool canRestartHamlib;
 
   @override
@@ -39,6 +72,10 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
   late final _mount = _copy(_preferences, 'rotctld');
   int _section = 0;
   bool _gridEntry = false;
+  bool _locating = false;
+  int _locationRevision = 0;
+  String? _locationMessage;
+  String? _locationError;
   StreamSubscription<StationMessage>? _events;
   StationMessage _choices = const {};
   final _tests = <String, String>{};
@@ -142,8 +179,94 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
   StationMessage _copy(StationMessage map, String key) =>
       Map<String, dynamic>.of(map[key] as StationMessage? ?? const {});
 
+  String? get _observerGrid {
+    final latitude = _observer['latitudeDeg'] as num?;
+    final longitude = _observer['longitudeDeg'] as num?;
+    if (latitude == null ||
+        longitude == null ||
+        !latitude.isFinite ||
+        !longitude.isFinite ||
+        latitude.abs() > 90 ||
+        longitude.abs() > 180) {
+      return null;
+    }
+    const letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+    // Use the same subsquare boundaries as the station engine.
+    final east = math.min(4319, ((longitude + 180) * 12).floor());
+    final north = math.min(4319, ((latitude + 90) * 24).floor());
+    return '${letters[east ~/ 240]}${letters[north ~/ 240]}'
+        '${east ~/ 24 % 10}${north ~/ 24 % 10}'
+        '${letters[east % 24]}${letters[north % 24]}';
+  }
+
+  void _editCoordinate(String key, String input) {
+    setState(() => _observer[key] = double.tryParse(input.trim()));
+  }
+
+  Future<void> _useDeviceLocation() async {
+    setState(() {
+      _locating = true;
+      _locationMessage = null;
+      _locationError = null;
+    });
+    try {
+      final position = await _readDeviceLocation();
+      final latitude = position.latitude;
+      final longitude = position.longitude;
+      if (!latitude.isFinite ||
+          !longitude.isFinite ||
+          latitude.abs() > 90 ||
+          longitude.abs() > 180) {
+        throw StateError('The device returned invalid coordinates.');
+      }
+      if (!mounted) return;
+      setState(() {
+        _observer['latitudeDeg'] = double.parse(latitude.toStringAsFixed(6));
+        _observer['longitudeDeg'] = double.parse(longitude.toStringAsFixed(6));
+        _locationRevision++;
+        _gridEntry = false;
+        final accuracy = position.accuracy;
+        _locationMessage = accuracy.isFinite && accuracy >= 1
+            ? 'Device location · ±${accuracy.round()} m'
+            : 'Device location received';
+      });
+    } on Object catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _locationError = switch (error) {
+          StateError(:final message) => message.toString(),
+          PlatformException()
+              when defaultTargetPlatform == TargetPlatform.windows =>
+            'Windows location is unavailable. Check Location Services and the Geolocation Service.',
+          TimeoutException() =>
+            'Location timed out. Try again or enter coordinates manually.',
+          _ =>
+            'Could not get a device location. Check Location Services or enter coordinates manually.',
+        };
+      });
+    } finally {
+      if (mounted) setState(() => _locating = false);
+    }
+  }
+
+  Future<void> _openWindowsLocationSettings() async {
+    try {
+      if (await Geolocator.openLocationSettings()) return;
+    } on PlatformException {
+      // Keep the manual path available if Windows cannot open Settings.
+    }
+    if (mounted) {
+      setState(
+        () => _locationError =
+            'Open Windows Settings → Privacy & security → Location.',
+      );
+    }
+  }
+
   void _apply() {
-    final count = widget.remote ? 1 : _forms.length;
+    final count = widget.remote
+        ? (widget.remoteObserver ? 2 : 1)
+        : _forms.length;
     for (var index = 0; index < count; index++) {
       if (_forms[index].currentState!.validate()) continue;
       setState(() => _section = index);
@@ -156,11 +279,15 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
       _preferences['rigctld'] = _rig;
       _preferences['rotctld'] = _mount;
       if (_wrap.isNotEmpty) _rotator['cableWrap'] = _wrap;
-      if (!_gridEntry) _observer.remove('grid');
     }
+    if (!_gridEntry) _observer.remove('grid');
+    final sendObserver =
+        !widget.remote ||
+        (widget.remoteObserver &&
+            !mapEquals(_observer, _copy(widget.current, 'observer')));
     Navigator.pop(context, <String, dynamic>{
       'preferences': _preferences,
-      if (!widget.remote && _observer.isNotEmpty) 'observer': _observer,
+      if (sendObserver && _observer.isNotEmpty) 'observer': _observer,
       if (!widget.remote) 'rotator': _rotator,
     });
   }
@@ -175,14 +302,18 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
     String? unit,
     bool whole = false,
     bool optional = false,
+    Key? fieldKey,
+    ValueChanged<String>? onChanged,
   }) {
     return TextFormField(
+      key: fieldKey,
       initialValue: (values[key] ?? fallback)?.toString(),
       decoration: InputDecoration(labelText: label, suffixText: unit),
       keyboardType: TextInputType.numberWithOptions(
         decimal: !whole,
         signed: min < 0,
       ),
+      onChanged: onChanged,
       validator: (value) {
         final input = value?.trim() ?? '';
         if (optional && input.isEmpty) return null;
@@ -437,7 +568,7 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
         height: 360,
         child: Column(
           children: [
-            if (!remote)
+            if (!remote || widget.remoteObserver)
               SingleChildScrollView(
                 scrollDirection: Axis.horizontal,
                 child: Row(
@@ -445,8 +576,7 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                     for (final (index, title) in [
                       'Tracking',
                       'Observer',
-                      'Hamlib',
-                      'Rotator',
+                      if (!remote) ...['Hamlib', 'Rotator'],
                     ].indexed)
                       Padding(
                         padding: const EdgeInsets.only(right: 5),
@@ -534,8 +664,54 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                       ],
                     ],
                   ]),
-                  if (!remote) ...[
+                  if (!remote || widget.remoteObserver)
                     _panel(1, [
+                      Align(
+                        alignment: AlignmentDirectional.centerStart,
+                        child: OutlinedButton.icon(
+                          onPressed: _locating ? null : _useDeviceLocation,
+                          icon: _locating
+                              ? const SizedBox.square(
+                                  dimension: 16,
+                                  child: CircularProgressIndicator(
+                                    strokeWidth: 2,
+                                  ),
+                                )
+                              : const Icon(Icons.my_location),
+                          label: Text(
+                            _locating
+                                ? 'Getting location…'
+                                : 'Use device location',
+                          ),
+                        ),
+                      ),
+                      if (_locationMessage case final message?)
+                        Semantics(liveRegion: true, child: Text(message)),
+                      if (_locationError case final error?)
+                        Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            error,
+                            style: TextStyle(
+                              color: Theme.of(context).colorScheme.error,
+                            ),
+                          ),
+                        ),
+                      if (_locationError != null &&
+                          defaultTargetPlatform == TargetPlatform.windows) ...[
+                        const Text(
+                          'In Windows Settings → Privacy & security → Location, turn on Location services. '
+                          'If the toggle is unavailable or the error persists, open Services as an administrator, '
+                          'set Geolocation Service to Manual, and select Start. Then try again.',
+                        ),
+                        Align(
+                          alignment: AlignmentDirectional.centerStart,
+                          child: TextButton(
+                            onPressed: _openWindowsLocationSettings,
+                            child: const Text('Open Windows location settings'),
+                          ),
+                        ),
+                      ],
                       SegmentedButton<bool>(
                         segments: const [
                           ButtonSegment(
@@ -570,6 +746,7 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                         const Text(
                           'Use decimal degrees. South and west are negative.',
                         ),
+                        Text('Maidenhead grid · ${_observerGrid ?? '—'}'),
                         _number(
                           _observer,
                           'latitudeDeg',
@@ -578,6 +755,12 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                           -90,
                           90,
                           unit: '°',
+                          onChanged: (value) =>
+                              _editCoordinate('latitudeDeg', value),
+                          fieldKey: ValueKey((
+                            'latitudeDeg',
+                            _locationRevision,
+                          )),
                         ),
                         _number(
                           _observer,
@@ -587,6 +770,12 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                           -180,
                           180,
                           unit: '°',
+                          onChanged: (value) =>
+                              _editCoordinate('longitudeDeg', value),
+                          fieldKey: ValueKey((
+                            'longitudeDeg',
+                            _locationRevision,
+                          )),
                         ),
                       ],
                       _number(
@@ -599,6 +788,7 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                         unit: 'm',
                       ),
                     ]),
+                  if (!remote) ...[
                     _panel(2, [
                       const Text(
                         'Start uses the saved settings for each daemon.',
@@ -714,7 +904,10 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
           onPressed: () => Navigator.pop(context),
           child: const Text('Cancel'),
         ),
-        FilledButton(onPressed: _apply, child: const Text('Apply')),
+        FilledButton(
+          onPressed: _locating ? null : _apply,
+          child: const Text('Apply'),
+        ),
       ],
     );
   }

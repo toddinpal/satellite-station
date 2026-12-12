@@ -2,7 +2,10 @@ param(
     [string]$Bind,
     [int]$Port = 4545,
     [string]$AudioName,
+    [string]$TransmitAudioName,
     [switch]$ListAudio,
+    [switch]$ListTransmitAudio,
+    [switch]$DisableTransmitAudio,
     [switch]$ConfigureOnly,
     [switch]$Stop,
     [switch]$InstallAutoStart,
@@ -14,6 +17,10 @@ $root = Split-Path -Parent $PSScriptRoot
 $audio = Join-Path $PSScriptRoot 'audio/StationAudio.exe'
 if ($ListAudio) {
     & $audio --list
+    exit $LASTEXITCODE
+}
+if ($ListTransmitAudio) {
+    & $audio --list-render
     exit $LASTEXITCODE
 }
 
@@ -52,6 +59,19 @@ if ($AudioName) {
     if ($inputs.Count -ne 1) { throw 'Choose one unambiguous Digirig audio input from -ListAudio.' }
     $capture = @{executable = $audio; deviceId = $inputs[0].id}
 }
+$transmit = $old.transmitAudio
+if ($DisableTransmitAudio -and $TransmitAudioName) {
+    throw 'Choose either a radio transmit audio endpoint or DisableTransmitAudio.'
+}
+if ($DisableTransmitAudio) { $transmit = $null }
+if ($TransmitAudioName) {
+    $devices = & $audio --list-render | ConvertFrom-Json
+    if ($LASTEXITCODE -ne 0) { throw 'Could not enumerate Windows playback endpoints.' }
+    $outputs = @($devices | Where-Object { $_.name -eq $TransmitAudioName })
+    if ($outputs.Count -ne 1) { throw 'Choose one radio USB playback device from -ListTransmitAudio.' }
+    if (!$InstallAutoStart -and !$old.desktopToken) { throw 'Use the shared station gateway for remote voice.' }
+    $transmit = @{executable = $audio; deviceId = $outputs[0].id}
+}
 
 function ConvertTo-Url64([byte[]]$bytes) {
     [Convert]::ToBase64String($bytes).TrimEnd('=').Replace('+', '-').Replace('/', '_')
@@ -83,6 +103,7 @@ if ($InstallAutoStart -or $old.desktopToken) {
     }
 }
 if ($capture) { $config.audio = $capture }
+if ($transmit) { $config.transmitAudio = $transmit }
 
 if ($InstallAutoStart) {
     if (Get-NetTCPConnection -LocalAddress '127.0.0.1' -LocalPort 4534 -State Listen -ErrorAction SilentlyContinue) {

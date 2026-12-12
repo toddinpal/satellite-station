@@ -39,6 +39,8 @@ The portable desktop packages include the Node.js runtime. Install Hamlib separa
 
 In **Station settings → Observer**, enter decimal-degree coordinates or a 4-, 6-, or 8-character Maidenhead grid. Locator entry uses the center of the square. Enter height above sea level in meters. Under **Tracking**, set your minimum elevation, Keplerian sources, CAT operating mode, receive VFO, and default plot. Keep the station computer's clock synchronized.
 
+Select **Use device location** to fill latitude and longitude from the current device. The coordinate form shows the six-character Maidenhead grid as you enter coordinates or use the device location. Choose **Apply** to save the coordinates. Station height stays as entered. On Android, take control of the idle shared station and open **Station → Station settings → Observer**. Use the phone’s location when it is at the antenna. Applying updates the station computer’s saved observer location and both apps use it for pass predictions.
+
 ### Connect Hamlib
 
 1. Connect each device and note its serial port and baud rate. For Bluetooth serial rotators, use the outgoing port Windows assigns to the controller.
@@ -99,7 +101,7 @@ Confirm the radio's transmit frequency or VFO before your first contact on a new
 
 The operating preset supplies the intended voice or data mode. Use the appropriate FM, linear, or packet preset for the payload in use. On a supported rig the app applies data-mode settings for compatible presets. Packet audio can be sent to a separate decoder such as Dire Wolf, and voice can be monitored through the radio speaker.
 
-**Enable CAT PTT** in Windows Hamlib settings affects a newly started local radio daemon. Android CAT requires the station daemon to report PTT type **None**. The phone can listen to station receive audio and operate the receive-only CAT controls.
+**Enable CAT PTT** in Windows Hamlib settings affects a newly started local radio daemon. Use PTT type **None** for ordinary Android CAT. The optional hold-to-talk setup below requires **Rig** and checks the active Split CAT route before keying.
 
 <!-- page -->
 
@@ -165,12 +167,18 @@ Android saves a successfully connected station. Use **Reconnect** the next time.
 
 ### Listen or take control
 
+Android opens on **Pass**, with the selected satellite, AOS or LOS countdown, Doppler frequencies, and live tracking controls. Use **Satellites** for the catalog and predicted passes, **Map** for the sky plot and world map, and **Station** for the observer, radio, rotator, and settings. Wider screens put these destinations in a side rail.
+
 - **Listen** starts the station's receive-audio stream. It is available while the desktop controls the station. Check the Android media output and volume if the stream is silent.
 - **Take control** enables the phone's station controls. If a desktop pass is active, choose **Wait until LOS** to queue the handoff or **Stop pass and take control** to end it and wait for hardware cleanup.
-- **Disconnect** releases control back to the desktop after cleanup. When the gateway loses the phone session during an Android-controlled pass, it stops that pass.
-- With control on Android, open **Station settings** to start or restart an idle Windows Hamlib daemon. Set hardware model, serial port, and baud rate on Windows. Android can enable configured Keplerian feeds for its session.
+- The **Disconnect from station** icon in the top action row returns control to the desktop after cleanup. When the gateway loses the phone session during an Android-controlled pass, it stops that pass.
+- With control on Android, open **Station → Station settings** to start or restart an idle Windows Hamlib daemon. Set hardware model, serial port, and baud rate on Windows. Android can enable configured Keplerian feeds for its session.
 
-Use a **PTT-disabled rigctld** for Android CAT. The app carries receive audio from the station to the phone.
+### Hold to talk on Android
+
+Remote voice is off by default. To enable it, select the radio's dedicated Windows USB playback endpoint using `mobile\Start-MobileStation.ps1 -ListTransmitAudio`. While idle, configure the shared gateway with `mobile\Start-MobileStation.ps1 -TransmitAudioName "<radio-playback-name>" -InstallAutoStart`. Set the rig's transmit audio input to the matching USB audio path and start its Hamlib daemon with **Enable CAT PTT**.
+
+On Android, take control, choose a voice preset, and start live tracking with **Split CAT**. When **Hold PTT** is enabled, press and hold it, allow microphone access if prompted, and speak when it reads **Transmitting**. Release to return to receive. The station also releases PTT when the phone disconnects or microphone frames stop arriving. Run the gateway setup with `-DisableTransmitAudio -InstallAutoStart` to disable remote voice.
 
 <!-- page -->
 

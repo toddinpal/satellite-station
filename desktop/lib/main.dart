@@ -1,6 +1,8 @@
 import 'dart:async';
+import 'dart:math' as math;
 import 'dart:ui' show AppExitResponse, FontFeature;
 
+import 'package:flutter/foundation.dart' show mapEquals;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -12,13 +14,13 @@ import 'keplerian_sources.dart';
 import 'satellite_tooltip.dart';
 import 'sky_plot.dart';
 import 'station_settings.dart';
+import 'station_theme.dart';
 import 'world_plot.dart';
 
-const _background = Color(0xFF101820);
-const _surface = Color(0xFF17232E);
-const _line = Color(0xFF314351);
-const _accent = Color(0xFF82E9D8);
-const _muted = Color(0xFFA4B6C7);
+const _background = stationBackground;
+const _surface = stationSurface;
+const _accent = stationAccent;
+const _muted = stationMuted;
 const _warning = Color(0xFFFFD766);
 const _hardwareError = Color(0xFFFF8A88);
 const stationAppName = 'Satellite Station';
@@ -42,39 +44,18 @@ class StationApp extends StatelessWidget {
   final Widget? remoteActions;
 
   @override
-  Widget build(BuildContext context) {
-    final scheme =
-        ColorScheme.fromSeed(
-          seedColor: _accent,
-          brightness: Brightness.dark,
-        ).copyWith(
-          primary: _accent,
-          onPrimary: _background,
-          surface: _surface,
-          onSurface: const Color(0xFFF1F6FA),
-          outline: _line,
-          onSurfaceVariant: _muted,
-        );
-    return MaterialApp(
-      title: stationAppName,
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        useMaterial3: true,
-        colorScheme: scheme,
-        scaffoldBackgroundColor: _background,
-        dividerColor: _line,
-        inputDecorationTheme: const InputDecorationTheme(
-          border: OutlineInputBorder(),
-          isDense: true,
-          contentPadding: EdgeInsets.symmetric(horizontal: 11, vertical: 9),
-        ),
-      ),
-      home: StationScreen(connection: connection, remoteActions: remoteActions),
-    );
-  }
+  Widget build(BuildContext context) => MaterialApp(
+    title: stationAppName,
+    debugShowCheckedModeBanner: false,
+    theme: stationTheme(),
+    highContrastTheme: stationTheme(highContrast: true),
+    home: StationScreen(connection: connection, remoteActions: remoteActions),
+  );
 }
 
 enum _Catalog { saved, visible, upcoming }
+
+enum _MobileTab { pass, satellites, map, station }
 
 class SatelliteGroup {
   const SatelliteGroup(this.id, this.name, [this.savedIds]);
@@ -155,6 +136,9 @@ class StationScreen extends StatefulWidget {
 }
 
 class _StationScreenState extends State<StationScreen> {
+  _MobileTab _mobileTab = _MobileTab.pass;
+  bool _narrowCatalogOpen = false;
+  bool _settingsDialogOpen = false;
   late final StreamSubscription<StationMessage> _subscription;
   late final AppLifecycleListener _lifecycle;
   final _downlink = TextEditingController();
@@ -186,6 +170,7 @@ class _StationScreenState extends State<StationScreen> {
   String? _stationLocation;
   ({num latitude, num longitude})? _observerPosition;
   StationMessage _stationSettings = const {};
+  StationMessage? _phoneObserver;
   final _daemonStatus = <String, String>{};
   final _daemonErrors = <String, ({String message, String? logPath})>{};
   bool _savingSettings = false;
@@ -266,6 +251,12 @@ class _StationScreenState extends State<StationScreen> {
     super.initState();
     _passTimer = Timer.periodic(const Duration(seconds: 1), _catalogTick);
     _subscription = widget.connection.events.listen(_receive);
+    if (widget.remoteActions == null) {
+      _windowChannel.setMethodCallHandler((call) async {
+        if (call.method != 'openSettings') throw MissingPluginException();
+        _openSettingsFromShortcut();
+      });
+    }
     _lifecycle = AppLifecycleListener(
       onExitRequested: () async {
         try {
@@ -281,6 +272,9 @@ class _StationScreenState extends State<StationScreen> {
 
   @override
   void dispose() {
+    if (widget.remoteActions == null) {
+      _windowChannel.setMethodCallHandler(null);
+    }
     _lifecycle.dispose();
     unawaited(_subscription.cancel());
     unawaited(widget.connection.close().catchError((Object _) {}));
@@ -309,6 +303,7 @@ class _StationScreenState extends State<StationScreen> {
             _ready = false;
             _busy = false;
             _homing = false;
+            _savingSettings = false;
             _scanning = false;
             _catalogPending = false;
           }
@@ -319,6 +314,7 @@ class _StationScreenState extends State<StationScreen> {
           _saved = _satellites(event);
           _cableWrap = event['cableWrap'] as StationMessage?;
           _setStationLocation(event['location']);
+          _phoneObserver = event['observer'] as StationMessage?;
           if (event['settings'] case final StationMessage settings
               when widget.remoteActions == null) {
             _applyStationSettings(settings, initial: true);
@@ -348,12 +344,20 @@ class _StationScreenState extends State<StationScreen> {
           readKepsStatus = _ready;
         case 'stationSettings':
           _savingSettings = false;
+          final previousObserver =
+              _stationSettings['observer'] as StationMessage?;
           _setStationLocation(event['location']);
           _cableWrap = event['cableWrap'] as StationMessage?;
           final previousRotator = _rotator;
           final previousRadio = _radio;
           final previousProvider = _kepsProvider;
           _applyStationSettings(event['settings'] as StationMessage);
+          if (!mapEquals(
+            previousObserver,
+            _stationSettings['observer'] as StationMessage?,
+          )) {
+            _resetObserverPredictions();
+          }
           readKepsStatus = true;
           if (previousProvider == _kepsProvider &&
               _customKeplerianSources.isNotEmpty) {
@@ -376,6 +380,16 @@ class _StationScreenState extends State<StationScreen> {
             _antennaAtHome = false;
             _antennaError = null;
             _rotatorNotice = null;
+          }
+        case 'stationObserver':
+          _savingSettings = false;
+          final observer = event['observer'] as StationMessage?;
+          if (!mapEquals(_phoneObserver, observer)) {
+            _phoneObserver = observer;
+            _setStationLocation(event['location']);
+            _resetObserverPredictions();
+            refreshPreview = _ready && _selected != null;
+            refreshCatalog = _ready && _catalogTab != _Catalog.saved;
           }
         case 'rigctldStatus':
           if (event['requestId'] == _rigctldRequest) {
@@ -591,7 +605,10 @@ class _StationScreenState extends State<StationScreen> {
             }
             break;
           }
-          if (operation == 'saveStationSettings') _savingSettings = false;
+          if (operation == 'saveStationSettings' ||
+              operation == 'saveObserver') {
+            _savingSettings = false;
+          }
           if (operation == 'rotatorHome' || operation == 'startup')
             _homing = false;
           if (operation == 'visible' || operation == 'upcoming') {
@@ -608,6 +625,7 @@ class _StationScreenState extends State<StationScreen> {
           if (operation == 'live' || operation == 'replay') _busy = false;
           if (operation == 'startup') {
             _ready = false;
+            _savingSettings = false;
             _busy = false;
             _scanning = false;
             _catalogPending = false;
@@ -658,6 +676,31 @@ class _StationScreenState extends State<StationScreen> {
       _stationLocation =
           '${_coordinate(latitude, 'N', 'S')}, '
           '${_coordinate(longitude, 'E', 'W')} · Grid $grid';
+    }
+  }
+
+  void _resetObserverPredictions() {
+    _visible = const [];
+    _upcoming = const [];
+    _visibleAt = null;
+    _upcomingMinimum = null;
+    _unavailable = 0;
+    _preview = null;
+    _previewError = null;
+    _sample = null;
+    _trail = const [];
+    _activePass = null;
+    _name = null;
+    if (_selected case final satellite?) {
+      _selected = Satellite.fromJson({
+        'noradId': satellite.id,
+        'name': satellite.name,
+        'downlinkHz': satellite.downlink,
+        'uplinkHz': satellite.uplink,
+        'downlinkMode': satellite.downlinkMode,
+        'uplinkMode': satellite.uplinkMode,
+        'alternatives': satellite.alternatives,
+      });
     }
   }
 
@@ -1124,7 +1167,24 @@ class _StationScreenState extends State<StationScreen> {
     }
   }
 
+  void _openSettingsFromShortcut() {
+    if (_settingsDialogOpen) return;
+    if (_canEditSettings) {
+      unawaited(_settings());
+    } else {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Station settings are available when the station is ready and idle.',
+          ),
+        ),
+      );
+    }
+  }
+
   Future<void> _settings({String? configureDaemon}) async {
+    if (_settingsDialogOpen) return;
+    _settingsDialogOpen = true;
     final remote = widget.remoteActions != null;
     final saved =
         _stationSettings['preferences'] as StationMessage? ?? const {};
@@ -1133,11 +1193,14 @@ class _StationScreenState extends State<StationScreen> {
       builder: (context) => StationSettingsDialog(
         remote: remote,
         remoteHardware: remote && _stationControlManaged,
+        remoteObserver: remote && _phoneObserver != null,
         canRestartHamlib: _canRestartHamlib,
         connection: widget.connection,
         configureDaemon: configureDaemon,
         current: {
           ..._stationSettings,
+          if (_phoneObserver case final observer? when remote)
+            'observer': observer,
           'daemonStatus': _daemonStatus,
           'preferences': {
             ...saved,
@@ -1153,8 +1216,8 @@ class _StationScreenState extends State<StationScreen> {
           },
         },
       ),
-    );
-    if (applied == null || !mounted) return;
+    ).whenComplete(() => _settingsDialogOpen = false);
+    if (applied == null || !mounted || !_canEditSettings) return;
     if (remote) {
       final previousProvider = _kepsProvider;
       setState(() {
@@ -1163,6 +1226,14 @@ class _StationScreenState extends State<StationScreen> {
         _previewError = null;
       });
       if (previousProvider != _kepsProvider) _requestKepsStatus();
+      if (applied['observer'] case final StationMessage observer) {
+        setState(() {
+          _savingSettings = true;
+          _error = null;
+        });
+        widget.connection.send({'command': 'saveObserver', ...observer});
+        return;
+      }
       if (_catalogTab != _Catalog.saved) _openCatalog(_catalogTab);
       _loadPreview(_selected);
       return;
@@ -1363,7 +1434,7 @@ class _StationScreenState extends State<StationScreen> {
     _updateWindowTitle();
     final theme = Theme.of(context);
     final sample = _sample;
-    return Scaffold(
+    final dashboard = Scaffold(
       body: SafeArea(
         minimum: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
         child: Column(
@@ -1390,17 +1461,18 @@ class _StationScreenState extends State<StationScreen> {
                 _Status(label: _status),
                 const SizedBox(width: 12),
                 if (widget.connection case final ProcessStationConnection local)
-                  IconButton(
-                    tooltip: 'Phone pairing',
+                  FilledButton.tonalIcon(
                     onPressed: () => _showPairing(local),
-                    icon: const Icon(Icons.qr_code),
+                    icon: const Icon(Icons.qr_code_2_rounded),
+                    label: const Text('Phone pairing'),
                   ),
-                IconButton(
-                  visualDensity: VisualDensity.compact,
-                  tooltip: 'Station settings',
-                  onPressed: _canEditSettings ? _settings : null,
-                  icon: const Icon(Icons.settings_outlined),
-                ),
+                if (widget.remoteActions == null)
+                  IconButton(
+                    visualDensity: VisualDensity.compact,
+                    tooltip: 'Station settings',
+                    onPressed: _canEditSettings ? _settings : null,
+                    icon: const Icon(Icons.settings_outlined),
+                  ),
               ],
             ),
             if (widget.remoteActions case final actions?) actions,
@@ -1445,14 +1517,42 @@ class _StationScreenState extends State<StationScreen> {
             Expanded(
               child: LayoutBuilder(
                 builder: (context, constraints) {
+                  if (widget.remoteActions != null) {
+                    return _dashboard(sample, mobileConstraints: constraints);
+                  }
                   final width = constraints.maxWidth;
                   final operations = _dashboard(sample);
                   if (width < 760) {
-                    return ListView(
+                    return Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        SizedBox(height: 328, child: _catalog()),
-                        const SizedBox(height: 8),
-                        operations,
+                        OutlinedButton.icon(
+                          key: const ValueKey('narrow-catalog-toggle'),
+                          onPressed: () => setState(
+                            () => _narrowCatalogOpen = !_narrowCatalogOpen,
+                          ),
+                          icon: Icon(
+                            _narrowCatalogOpen
+                                ? Icons.close
+                                : Icons.satellite_alt_outlined,
+                          ),
+                          label: Text(
+                            _narrowCatalogOpen
+                                ? 'Hide satellites'
+                                : 'Show satellites',
+                          ),
+                        ),
+                        const SizedBox(height: 6),
+                        Expanded(
+                          child: _narrowCatalogOpen
+                              ? _catalog(scrollHeader: true)
+                              : SingleChildScrollView(
+                                  key: const PageStorageKey(
+                                    'narrow-desktop-pass',
+                                  ),
+                                  child: operations,
+                                ),
+                        ),
                       ],
                     );
                   }
@@ -1461,7 +1561,11 @@ class _StationScreenState extends State<StationScreen> {
                     children: [
                       SizedBox(
                         width: width > 1100 ? 284 : 256,
-                        child: _catalog(),
+                        child: _catalog(
+                          scrollHeader:
+                              constraints.maxHeight < 540 ||
+                              MediaQuery.textScalerOf(context).scale(12) > 15,
+                        ),
                       ),
                       const SizedBox(width: 10),
                       Expanded(child: SingleChildScrollView(child: operations)),
@@ -1473,6 +1577,14 @@ class _StationScreenState extends State<StationScreen> {
           ],
         ),
       ),
+    );
+    if (widget.remoteActions != null) return dashboard;
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.comma, control: true):
+            _openSettingsFromShortcut,
+      },
+      child: Focus(autofocus: true, child: dashboard),
     );
   }
 
@@ -1587,7 +1699,7 @@ class _StationScreenState extends State<StationScreen> {
     };
   }
 
-  Widget _catalog() {
+  Widget _catalog({bool mobile = false, bool scrollHeader = false}) {
     final unfiltered = switch (_catalogTab) {
       _Catalog.saved => _savedInGroup,
       _Catalog.visible => _visible,
@@ -1598,242 +1710,278 @@ class _StationScreenState extends State<StationScreen> {
     final kepsDownload = keps?.downloadedAt;
     final kepsRefresh = _nextKepsRefresh;
     const kepsStyle = TextStyle(color: _muted, fontSize: 11);
-    return _Panel(
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Row(
-            children: [
-              const Expanded(child: _Heading('Satellites')),
-              Tooltip(
-                message: 'Filter by the latest AMSAT Heard report',
-                child: OutlinedButton.icon(
-                  icon: const Icon(Icons.filter_list, size: 17),
-                  label: Text(
-                    _heardOnly ? 'Heard · $_heardHours h' : 'Last heard',
-                  ),
-                  style: OutlinedButton.styleFrom(
-                    visualDensity: VisualDensity.compact,
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                  ),
-                  onPressed: _ready ? _editHeardFilter : null,
-                ),
-              ),
-            ],
-          ),
-          if (_groups.length > 1) ...[
-            const SizedBox(height: 5),
-            DropdownButtonFormField<String>(
-              initialValue: _group,
-              isExpanded: true,
-              decoration: const InputDecoration(
-                labelText: 'Satellite group',
-                isDense: true,
-              ),
-              items: [
-                for (final group in _groups)
-                  DropdownMenuItem(value: group.id, child: Text(group.name)),
-              ],
-              onChanged: !_ready ? null : _changeGroup,
-            ),
+    Widget row(BuildContext context, int index) {
+      final satellite = list[index];
+      final isSelected =
+          _selected?.id == satellite.id &&
+          (_catalogTab != _Catalog.upcoming || _selected?.aos == satellite.aos);
+      return ListTile(
+        dense: !mobile,
+        isThreeLine: satellite.peakElevation != null,
+        visualDensity: mobile ? VisualDensity.standard : VisualDensity.compact,
+        minVerticalPadding: 3,
+        selected: isSelected,
+        selectedTileColor: _accent.withValues(alpha: .08),
+        selectedColor: _accent,
+        title: _satelliteTooltip(
+          satellite.name,
+          Text(satellite.name, maxLines: 1, overflow: TextOverflow.ellipsis),
+        ),
+        subtitle: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            _catalogSubtitle(satellite),
+            if (_catalogTab == _Catalog.upcoming && satellite.id == 25544)
+              _issModes()
+            else if (_group != 'noaa' && !_isNoaa(satellite))
+              _amsatStatus(satellite, compact: true),
           ],
-          const SizedBox(height: 6),
-          SizedBox(
-            width: double.infinity,
-            child: SegmentedButton<_Catalog>(
-              showSelectedIcon: false,
-              style: SegmentedButton.styleFrom(
-                textStyle: const TextStyle(fontSize: 11.5),
-                padding: const EdgeInsets.symmetric(horizontal: 5),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                visualDensity: VisualDensity.compact,
+        ),
+        trailing: satellite.elevation == null
+            ? null
+            : Text(_degrees(satellite.elevation)),
+        onTap: () {
+          _select(satellite);
+          if (mobile && !_busy) setState(() => _mobileTab = _MobileTab.pass);
+          if (!mobile && _narrowCatalogOpen && !_busy) {
+            setState(() => _narrowCatalogOpen = false);
+          }
+        },
+      );
+    }
+
+    final header = <Widget>[
+      Row(
+        children: [
+          const Expanded(child: _Heading('Satellites')),
+          Tooltip(
+            message: 'Filter by the latest AMSAT Heard report',
+            child: OutlinedButton.icon(
+              icon: const Icon(Icons.filter_list, size: 17),
+              label: Text(_heardOnly ? 'Heard · $_heardHours h' : 'Last heard'),
+              style: OutlinedButton.styleFrom(
+                visualDensity: mobile
+                    ? VisualDensity.standard
+                    : VisualDensity.compact,
+                tapTargetSize: mobile
+                    ? MaterialTapTargetSize.padded
+                    : MaterialTapTargetSize.shrinkWrap,
+                padding: const EdgeInsets.symmetric(horizontal: 8),
               ),
-              segments: const [
-                ButtonSegment(value: _Catalog.saved, label: Text('Saved')),
-                ButtonSegment(
-                  value: _Catalog.visible,
-                  label: Text('Visible now'),
-                ),
-                ButtonSegment(
-                  value: _Catalog.upcoming,
-                  label: Text('Upcoming AOS'),
-                ),
-              ],
-              selected: {_catalogTab},
-              onSelectionChanged: !_ready
-                  ? null
-                  : (selection) => _openCatalog(selection.single),
+              onPressed: _ready ? _editHeardFilter : null,
             ),
-          ),
-          Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      'Keps · $_kepsProvider\n'
-                      '${kepsDownload == null ? 'No download recorded' : 'Updated ${_localTimestamp(context, kepsDownload, includeSeconds: true, includeTimeZone: true)}'}',
-                      style: kepsStyle,
-                    ),
-                    if (kepsRefresh != null)
-                      ValueListenableBuilder(
-                        valueListenable: _passClock,
-                        builder: (context, now, _) {
-                          final remaining = _timeRemaining(kepsRefresh, now);
-                          final time = _localTimestamp(
-                            context,
-                            kepsRefresh,
-                            includeDate: !DateUtils.isSameDay(
-                              DateTime.parse(kepsRefresh).toLocal(),
-                              now,
-                            ),
-                            includeSeconds: true,
-                            includeTimeZone: true,
-                          );
-                          return Tooltip(
-                            message:
-                                'The catalog refreshes automatically when due.',
-                            child: Text(
-                              'Next $time · ${remaining == null ? 'due' : 'in $remaining'}',
-                              style: kepsStyle,
-                            ),
-                          );
-                        },
-                      ),
-                  ],
-                ),
-              ),
-              IconButton(
-                icon: _kepsRefreshProvider == _kepsProvider
-                    ? const SizedBox.square(
-                        dimension: 16,
-                        child: CircularProgressIndicator(strokeWidth: 2),
-                      )
-                    : const Icon(Icons.downloading, size: 19),
-                visualDensity: VisualDensity.compact,
-                constraints: const BoxConstraints(minWidth: 36, minHeight: 36),
-                tooltip: 'Refresh Keps',
-                onPressed: !_ready || _kepsRefreshProvider != null
-                    ? null
-                    : _refreshKeps,
-              ),
-            ],
-          ),
-          if (_kepsError case final message?)
-            Tooltip(
-              message: message,
-              child: const Text(
-                'Keps refresh failed',
-                style: TextStyle(color: _muted, fontSize: 11),
-              ),
-            ),
-          if (_catalogTab != _Catalog.saved) ...[
-            const SizedBox(height: 4),
-            Row(
-              children: [
-                Expanded(
-                  child: Text(
-                    _catalogError ??
-                        switch ((_catalogTab, _scanning)) {
-                          (_Catalog.upcoming, true) =>
-                            'Predicting acquisition times…',
-                          (_Catalog.upcoming, false) =>
-                            'Local time · ${_upcomingMinimum ?? _minimumElevation}° minimum'
-                                '${_unavailable == 0 ? '' : '\n$_unavailable without current orbital elements'}',
-                          (_, true) => 'Checking visibility…',
-                          _ =>
-                            _visibleAt == null
-                                ? '$_minimumElevation° minimum'
-                                : 'Updated ${_utcLabel(_visibleAt)}',
-                        },
-                    style: const TextStyle(color: _muted, fontSize: 11),
-                  ),
-                ),
-                IconButton(
-                  icon: const Icon(Icons.refresh, size: 19),
-                  visualDensity: VisualDensity.compact,
-                  tooltip: _catalogTab == _Catalog.upcoming
-                      ? 'Refresh upcoming passes'
-                      : 'Refresh visible satellites',
-                  onPressed: _scanning ? null : () => _openCatalog(_catalogTab),
-                ),
-              ],
-            ),
-          ] else
-            const SizedBox(height: 5),
-          if (_busy && _selectionChangedDuringPass && _selected != null)
-            _satelliteTooltip(
-              _selected!.name,
-              Text(
-                'Next selection · ${_selected!.name}',
-                style: const TextStyle(color: _accent, fontSize: 11),
-              ),
-            ),
-          if (_group != 'noaa')
-            const Padding(
-              padding: EdgeInsets.only(bottom: 3),
-              child: Text(
-                amsatAttribution,
-                style: TextStyle(color: _muted, fontSize: 11),
-              ),
-            ),
-          Expanded(
-            child: list.isEmpty
-                ? Center(
-                    child: Text(
-                      _emptyCatalogMessage(unfiltered.isNotEmpty),
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: _muted),
-                    ),
-                  )
-                : ListView.separated(
-                    itemCount: list.length,
-                    separatorBuilder: (_, _) => const Divider(height: 1),
-                    itemBuilder: (context, index) {
-                      final satellite = list[index];
-                      final isSelected =
-                          _selected?.id == satellite.id &&
-                          (_catalogTab != _Catalog.upcoming ||
-                              _selected?.aos == satellite.aos);
-                      return ListTile(
-                        dense: true,
-                        isThreeLine: satellite.peakElevation != null,
-                        visualDensity: VisualDensity.compact,
-                        minVerticalPadding: 3,
-                        selected: isSelected,
-                        selectedTileColor: _accent.withValues(alpha: .08),
-                        selectedColor: _accent,
-                        title: _satelliteTooltip(
-                          satellite.name,
-                          Text(
-                            satellite.name,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                          ),
-                        ),
-                        subtitle: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: [
-                            _catalogSubtitle(satellite),
-                            if (_catalogTab == _Catalog.upcoming &&
-                                satellite.id == 25544)
-                              _issModes()
-                            else if (_group != 'noaa' && !_isNoaa(satellite))
-                              _amsatStatus(satellite, compact: true),
-                          ],
-                        ),
-                        trailing: satellite.elevation == null
-                            ? null
-                            : Text(_degrees(satellite.elevation)),
-                        onTap: () => _select(satellite),
-                      );
-                    },
-                  ),
           ),
         ],
       ),
+      if (_groups.length > 1) ...[
+        const SizedBox(height: 5),
+        DropdownButtonFormField<String>(
+          initialValue: _group,
+          isExpanded: true,
+          decoration: const InputDecoration(
+            labelText: 'Satellite group',
+            isDense: true,
+          ),
+          items: [
+            for (final group in _groups)
+              DropdownMenuItem(value: group.id, child: Text(group.name)),
+          ],
+          onChanged: !_ready ? null : _changeGroup,
+        ),
+      ],
+      const SizedBox(height: 6),
+      SizedBox(
+        width: double.infinity,
+        child: SegmentedButton<_Catalog>(
+          showSelectedIcon: false,
+          style: SegmentedButton.styleFrom(
+            textStyle: const TextStyle(fontSize: 11.5),
+            padding: const EdgeInsets.symmetric(horizontal: 5),
+            tapTargetSize: mobile
+                ? MaterialTapTargetSize.padded
+                : MaterialTapTargetSize.shrinkWrap,
+            visualDensity: mobile
+                ? VisualDensity.standard
+                : VisualDensity.compact,
+          ),
+          segments: const [
+            ButtonSegment(value: _Catalog.saved, label: Text('Saved')),
+            ButtonSegment(value: _Catalog.visible, label: Text('Visible now')),
+            ButtonSegment(
+              value: _Catalog.upcoming,
+              label: Text('Upcoming AOS'),
+            ),
+          ],
+          selected: {_catalogTab},
+          onSelectionChanged: !_ready
+              ? null
+              : (selection) => _openCatalog(selection.single),
+        ),
+      ),
+      Row(
+        children: [
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Keps · $_kepsProvider\n'
+                  '${kepsDownload == null ? 'No download recorded' : 'Updated ${_localTimestamp(context, kepsDownload, includeSeconds: true, includeTimeZone: true)}'}',
+                  style: kepsStyle,
+                ),
+                if (kepsRefresh != null)
+                  ValueListenableBuilder(
+                    valueListenable: _passClock,
+                    builder: (context, now, _) {
+                      final remaining = _timeRemaining(kepsRefresh, now);
+                      final time = _localTimestamp(
+                        context,
+                        kepsRefresh,
+                        includeDate: !DateUtils.isSameDay(
+                          DateTime.parse(kepsRefresh).toLocal(),
+                          now,
+                        ),
+                        includeSeconds: true,
+                        includeTimeZone: true,
+                      );
+                      return Tooltip(
+                        message:
+                            'The catalog refreshes automatically when due.',
+                        child: Text(
+                          'Next $time · ${remaining == null ? 'due' : 'in $remaining'}',
+                          style: kepsStyle,
+                        ),
+                      );
+                    },
+                  ),
+              ],
+            ),
+          ),
+          IconButton(
+            icon: _kepsRefreshProvider == _kepsProvider
+                ? const SizedBox.square(
+                    dimension: 16,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  )
+                : const Icon(Icons.downloading, size: 19),
+            visualDensity: mobile
+                ? VisualDensity.standard
+                : VisualDensity.compact,
+            constraints: BoxConstraints(
+              minWidth: mobile ? 48 : 36,
+              minHeight: mobile ? 48 : 36,
+            ),
+            tooltip: 'Refresh Keps',
+            onPressed: !_ready || _kepsRefreshProvider != null
+                ? null
+                : _refreshKeps,
+          ),
+        ],
+      ),
+      if (_kepsError case final message?)
+        Tooltip(
+          message: message,
+          child: const Text(
+            'Keps refresh failed',
+            style: TextStyle(color: _muted, fontSize: 11),
+          ),
+        ),
+      if (_catalogTab != _Catalog.saved) ...[
+        const SizedBox(height: 4),
+        Row(
+          children: [
+            Expanded(
+              child: Text(
+                _catalogError ??
+                    switch ((_catalogTab, _scanning)) {
+                      (_Catalog.upcoming, true) =>
+                        'Predicting acquisition times…',
+                      (_Catalog.upcoming, false) =>
+                        'Local time · ${_upcomingMinimum ?? _minimumElevation}° minimum'
+                            '${_unavailable == 0 ? '' : '\n$_unavailable without current orbital elements'}',
+                      (_, true) => 'Checking visibility…',
+                      _ =>
+                        _visibleAt == null
+                            ? '$_minimumElevation° minimum'
+                            : 'Updated ${_utcLabel(_visibleAt)}',
+                    },
+                style: const TextStyle(color: _muted, fontSize: 11),
+              ),
+            ),
+            IconButton(
+              icon: const Icon(Icons.refresh, size: 19),
+              visualDensity: mobile
+                  ? VisualDensity.standard
+                  : VisualDensity.compact,
+              tooltip: _catalogTab == _Catalog.upcoming
+                  ? 'Refresh upcoming passes'
+                  : 'Refresh visible satellites',
+              onPressed: _scanning ? null : () => _openCatalog(_catalogTab),
+            ),
+          ],
+        ),
+      ] else
+        const SizedBox(height: 5),
+      if (_busy && _selectionChangedDuringPass && _selected != null)
+        _satelliteTooltip(
+          _selected!.name,
+          Text(
+            'Next selection · ${_selected!.name}',
+            style: const TextStyle(color: _accent, fontSize: 11),
+          ),
+        ),
+      if (_group != 'noaa')
+        const Padding(
+          padding: EdgeInsets.only(bottom: 3),
+          child: Text(
+            amsatAttribution,
+            style: TextStyle(color: _muted, fontSize: 11),
+          ),
+        ),
+    ];
+    final empty = Center(
+      child: Text(
+        _emptyCatalogMessage(unfiltered.isNotEmpty),
+        textAlign: TextAlign.center,
+        style: const TextStyle(color: _muted),
+      ),
+    );
+    return _Panel(
+      child: mobile || scrollHeader
+          ? CustomScrollView(
+              key: PageStorageKey(
+                mobile ? 'mobile-satellites' : 'desktop-satellites',
+              ),
+              slivers: [
+                SliverList.list(children: header),
+                if (list.isEmpty)
+                  SliverPadding(
+                    padding: const EdgeInsets.symmetric(vertical: 24),
+                    sliver: SliverToBoxAdapter(child: empty),
+                  )
+                else
+                  SliverList.separated(
+                    itemCount: list.length,
+                    itemBuilder: row,
+                    separatorBuilder: (_, _) => const Divider(height: 1),
+                  ),
+              ],
+            )
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ...header,
+                Expanded(
+                  child: list.isEmpty
+                      ? empty
+                      : ListView.separated(
+                          itemCount: list.length,
+                          itemBuilder: row,
+                          separatorBuilder: (_, _) => const Divider(height: 1),
+                        ),
+                ),
+              ],
+            ),
     );
   }
 
@@ -2005,7 +2153,7 @@ class _StationScreenState extends State<StationScreen> {
     );
   }
 
-  Widget _passSummary() {
+  Widget _passSummary({bool prominent = false}) {
     const style = TextStyle(color: _muted);
     final satellite = _busy ? _runningSatellite : _selected;
     final forecast = _activePass ?? _preview?['pass'] as StationMessage?;
@@ -2050,7 +2198,12 @@ class _StationScreenState extends State<StationScreen> {
         final untilLos = !_replayPass && los != null && untilAos == null
             ? _timeRemaining(los, now)
             : null;
-        return Wrap(
+        final countdown = untilAos != null
+            ? 'AOS in $untilAos'
+            : untilLos != null
+            ? 'LOS in $untilLos'
+            : null;
+        final times = Wrap(
           spacing: 18,
           runSpacing: 3,
           children: [
@@ -2059,8 +2212,7 @@ class _StationScreenState extends State<StationScreen> {
               label('LOS', los, beyondWindow ? 'beyond 24 h' : 'pending'),
               style: style,
             ),
-            if (untilAos != null) Text('AOS in $untilAos', style: style),
-            if (untilLos != null) Text('LOS in $untilLos', style: style),
+            if (!prominent && countdown != null) Text(countdown, style: style),
             if (duration != null && duration > Duration.zero)
               Text(
                 'Duration ${_durationLabel((duration.inMilliseconds / 1000).round())}',
@@ -2068,11 +2220,29 @@ class _StationScreenState extends State<StationScreen> {
               ),
           ],
         );
+        if (!prominent || countdown == null) return times;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Text(
+              countdown,
+              style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                color: _accent,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+            const SizedBox(height: 3),
+            times,
+          ],
+        );
       },
     );
   }
 
-  Widget _dashboard(StationMessage? sample) {
+  Widget _dashboard(
+    StationMessage? sample, {
+    BoxConstraints? mobileConstraints,
+  }) {
     final preview = sample == null ? _preview : null;
     final displayed = sample ?? preview;
     final plannedElements = _activePass?['elements'];
@@ -2128,230 +2298,269 @@ class _StationScreenState extends State<StationScreen> {
         );
       }
     }
+    final mobile = mobileConstraints != null;
+    final skyHeight = mobileConstraints == null
+        ? 245.0
+        : math
+              .min(
+                (mobileConstraints.maxWidth - 28).clamp(200.0, 520.0),
+                (mobileConstraints.maxHeight - 100).clamp(180.0, 520.0),
+              )
+              .toDouble();
+    final metrics = LayoutBuilder(
+      builder: (context, constraints) {
+        final position = [
+          _Metric(
+            'Azimuth',
+            _degrees(displayed?['azimuthDeg'] as num?),
+            wrap: mobile,
+          ),
+          _Metric(
+            'Elevation',
+            _degrees(displayed?['elevationDeg'] as num?),
+            wrap: mobile,
+          ),
+          Tooltip(
+            message: 'Distance from the observer to the satellite',
+            child: _Metric(
+              'Distance',
+              _distance(displayed?['rangeKm'] as num?),
+              wrap: mobile,
+            ),
+          ),
+        ];
+        final frequencies = [
+          _Metric(
+            receiveMode == null
+                ? 'RX frequency'
+                : 'RX frequency · $receiveMode',
+            _frequency(displayed?['rxHz'] as num?),
+            offline: _rigctldConnected == false,
+            wrap: mobile,
+          ),
+          _Metric(
+            transmitMode == null
+                ? 'TX estimate'
+                : 'TX estimate · $transmitMode',
+            _frequency(displayed?['txHz'] as num?),
+            offline: _rigctldConnected == false,
+            wrap: mobile,
+          ),
+        ];
+        Widget row(List<Widget> metrics) => Row(
+          children: [
+            for (final (index, metric) in metrics.indexed) ...[
+              if (index > 0) const SizedBox(width: 9),
+              Expanded(child: metric),
+            ],
+          ],
+        );
+        return constraints.maxWidth >= 760
+            ? row([...position, ...frequencies])
+            : Column(
+                children: [
+                  row(position),
+                  const SizedBox(height: 6),
+                  row(frequencies),
+                ],
+              );
+      },
+    );
+    final summary = _Panel(
+      key: const ValueKey('selected-satellite-panel'),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          _satelliteTooltip(
+            displayedName,
+            Text(
+              displayedName ?? 'Select a satellite',
+              style: Theme.of(
+                context,
+              ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
+            ),
+            fallback: displayedSatellite?.name,
+          ),
+          const SizedBox(height: 4),
+          _passSummary(prominent: mobile),
+          if (mobile) ...[
+            const SizedBox(height: 10),
+            metrics,
+            const SizedBox(height: 6),
+          ],
+          if (displayedSatellite?.id == 25544) ...[
+            const SizedBox(height: 2),
+            _issModes(),
+          ] else if (displayedSatellite case final Satellite satellite
+              when !_isNoaa(satellite)) ...[
+            const SizedBox(height: 2),
+            _amsatStatus(
+              satellite,
+              name: _busy ? _name : operatingPreset?['name'] as String?,
+            ),
+          ],
+          if (_stationLocation case final location? when !mobile) ...[
+            const SizedBox(height: 2),
+            Text('Observer · $location', style: const TextStyle(color: _muted)),
+          ],
+          if (elements case {
+            'source': final String source,
+            'epoch': final String epoch,
+          }) ...[
+            const SizedBox(height: 2),
+            Text(
+              'Keps · $source · Epoch ${_utcLabel(epoch, includeDate: true)}',
+              style: const TextStyle(color: _muted),
+            ),
+          ],
+          if (preview != null ||
+              _previewRequest != null ||
+              _previewError != null) ...[
+            const SizedBox(height: 2),
+            Text(switch ((preview, _previewError)) {
+              (_, final String error) => 'Position preview unavailable. $error',
+              (final StationMessage _, _) =>
+                'Current position preview'
+                    '${previewEl != null && previewEl < 0 ? ' · Below horizon' : ''}'
+                    '${shift == null ? '' : ' · RX Doppler ${shift >= 0 ? '+' : ''}${shift.toStringAsFixed(0)} Hz'}',
+              _ => 'Calculating current position…',
+            }, style: const TextStyle(color: _accent)),
+          ],
+          if (_notice != null) ...[
+            const SizedBox(height: 2),
+            Text(_notice!, style: const TextStyle(color: _accent)),
+          ],
+          if (!mobile) ...[const SizedBox(height: 8), metrics],
+        ],
+      ),
+    );
+    final hardware = LayoutBuilder(
+      builder: (context, constraints) {
+        final rotator = _rotatorPanel(mount);
+        final radio = _radioPanel(sample);
+        if (constraints.maxWidth < 430) {
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [rotator, const SizedBox(height: 7), radio],
+          );
+        }
+        return Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(child: rotator),
+            const SizedBox(width: 7),
+            Expanded(child: radio),
+          ],
+        );
+      },
+    );
+    final chart = _Panel(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 6,
+            children: [
+              SegmentedButton<String>(
+                showSelectedIcon: false,
+                style: SegmentedButton.styleFrom(
+                  tapTargetSize: mobileConstraints == null
+                      ? MaterialTapTargetSize.shrinkWrap
+                      : MaterialTapTargetSize.padded,
+                  visualDensity: mobileConstraints == null
+                      ? VisualDensity.compact
+                      : VisualDensity.standard,
+                ),
+                segments: const [
+                  ButtonSegment(value: 'sky', label: Text('Sky plot')),
+                  ButtonSegment(value: 'world', label: Text('World map')),
+                ],
+                selected: {_plot},
+                onSelectionChanged: (selected) =>
+                    _saveDisplayPreferences(plot: selected.single),
+              ),
+              if (mobile && _plot == 'sky')
+                TextButton.icon(
+                  onPressed: _ready
+                      ? () {
+                          _openCatalog(_Catalog.visible);
+                          setState(() => _mobileTab = _MobileTab.satellites);
+                        }
+                      : null,
+                  icon: const Icon(Icons.list),
+                  label: const Text('Visible satellites'),
+                ),
+              if ((displayed?['at'] ?? previewTime) case final String time)
+                Text(
+                  _utcLabel(time),
+                  style: const TextStyle(color: _muted, fontSize: 11),
+                ),
+            ],
+          ),
+          const SizedBox(height: 5),
+          if (_plot == 'world')
+            WorldPlot(
+              name: displayedSatellite?.name ?? _name,
+              comment: _amsatComments.forName(
+                displayedName,
+                fallback: displayedSatellite?.name,
+              ),
+              latitude: displayed?['satelliteLatitudeDeg'] as num?,
+              longitude: displayed?['satelliteLongitudeDeg'] as num?,
+              observerLatitude: _observerPosition?.latitude,
+              observerLongitude: _observerPosition?.longitude,
+              heightKm: displayed?['satelliteHeightKm'] as num?,
+              track: displayed?['groundTrack'] as List? ?? const [],
+              sun: displayed?['sun'] as List?,
+              moon: displayed?['moon'] as List?,
+              layers: _mapLayers,
+              basemap: _basemap,
+              view: _mapView,
+              touch: mobile,
+              onDisplayChanged: (view, layers, basemap) =>
+                  _saveDisplayPreferences(
+                    mapView: view,
+                    mapLayers: layers,
+                    basemap: basemap,
+                  ),
+            )
+          else
+            SizedBox(
+              height: skyHeight,
+              width: double.infinity,
+              child: SkyPlot(
+                trail: _trail,
+                target: point,
+                markers: markers,
+                markerTargetSize: mobile ? 48 : 24,
+              ),
+            ),
+        ],
+      ),
+    );
+    final controls = _controls(sample);
+    if (mobileConstraints != null) {
+      return _mobileWorkspace(
+        mobileConstraints,
+        summary: summary,
+        controls: controls,
+        chart: chart,
+        hardware: hardware,
+      );
+    }
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _Panel(
-          key: const ValueKey('selected-satellite-panel'),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              _satelliteTooltip(
-                displayedName,
-                Text(
-                  displayedName ?? 'Select a satellite',
-                  style: Theme.of(
-                    context,
-                  ).textTheme.titleLarge?.copyWith(fontWeight: FontWeight.w700),
-                ),
-                fallback: displayedSatellite?.name,
-              ),
-              const SizedBox(height: 4),
-              _passSummary(),
-              if (displayedSatellite?.id == 25544) ...[
-                const SizedBox(height: 2),
-                _issModes(),
-              ] else if (displayedSatellite case final Satellite satellite
-                  when !_isNoaa(satellite)) ...[
-                const SizedBox(height: 2),
-                _amsatStatus(
-                  satellite,
-                  name: _busy ? _name : operatingPreset?['name'] as String?,
-                ),
-              ],
-              if (_stationLocation case final location?) ...[
-                const SizedBox(height: 2),
-                Text(
-                  'Observer · $location',
-                  style: const TextStyle(color: _muted),
-                ),
-              ],
-              if (elements case {
-                'source': final String source,
-                'epoch': final String epoch,
-              }) ...[
-                const SizedBox(height: 2),
-                Text(
-                  'Keps · $source · Epoch ${_utcLabel(epoch, includeDate: true)}',
-                  style: const TextStyle(color: _muted),
-                ),
-              ],
-              if (preview != null ||
-                  _previewRequest != null ||
-                  _previewError != null) ...[
-                const SizedBox(height: 2),
-                Text(switch ((preview, _previewError)) {
-                  (_, final String error) =>
-                    'Position preview unavailable. $error',
-                  (final StationMessage _, _) =>
-                    'Current position preview'
-                        '${previewEl != null && previewEl < 0 ? ' · Below horizon' : ''}'
-                        '${shift == null ? '' : ' · RX Doppler ${shift >= 0 ? '+' : ''}${shift.toStringAsFixed(0)} Hz'}',
-                  _ => 'Calculating current position…',
-                }, style: const TextStyle(color: _accent)),
-              ],
-              if (_notice != null) ...[
-                const SizedBox(height: 2),
-                Text(_notice!, style: const TextStyle(color: _accent)),
-              ],
-              const SizedBox(height: 8),
-              LayoutBuilder(
-                builder: (context, constraints) {
-                  final position = [
-                    _Metric(
-                      'Azimuth',
-                      _degrees(displayed?['azimuthDeg'] as num?),
-                    ),
-                    _Metric(
-                      'Elevation',
-                      _degrees(displayed?['elevationDeg'] as num?),
-                    ),
-                    Tooltip(
-                      message: 'Distance from the observer to the satellite',
-                      child: _Metric(
-                        'Distance',
-                        _distance(displayed?['rangeKm'] as num?),
-                      ),
-                    ),
-                  ];
-                  final frequencies = [
-                    _Metric(
-                      receiveMode == null
-                          ? 'RX frequency'
-                          : 'RX frequency · $receiveMode',
-                      _frequency(displayed?['rxHz'] as num?),
-                      offline: _rigctldConnected == false,
-                    ),
-                    _Metric(
-                      transmitMode == null
-                          ? 'TX estimate'
-                          : 'TX estimate · $transmitMode',
-                      _frequency(displayed?['txHz'] as num?),
-                      offline: _rigctldConnected == false,
-                    ),
-                  ];
-                  Widget row(List<Widget> metrics) => Row(
-                    children: [
-                      for (final (index, metric) in metrics.indexed) ...[
-                        if (index > 0) const SizedBox(width: 9),
-                        Expanded(child: metric),
-                      ],
-                    ],
-                  );
-                  return constraints.maxWidth >= 760
-                      ? row([...position, ...frequencies])
-                      : Column(
-                          children: [
-                            row(position),
-                            const SizedBox(height: 6),
-                            row(frequencies),
-                          ],
-                        );
-                },
-              ),
-            ],
-          ),
-        ),
+        summary,
         if (_ready || _stationLocation != null || _antennaError != null) ...[
           const SizedBox(height: 7),
-          LayoutBuilder(
-            builder: (context, constraints) {
-              final rotator = _rotatorPanel(mount);
-              final radio = _radioPanel(sample);
-              if (constraints.maxWidth < 430) {
-                return Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [rotator, const SizedBox(height: 7), radio],
-                );
-              }
-              return Row(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Expanded(child: rotator),
-                  const SizedBox(width: 7),
-                  Expanded(child: radio),
-                ],
-              );
-            },
-          ),
+          hardware,
         ],
         const SizedBox(height: 7),
         LayoutBuilder(
           builder: (context, constraints) {
-            final chart = _Panel(
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Wrap(
-                    alignment: WrapAlignment.spaceBetween,
-                    crossAxisAlignment: WrapCrossAlignment.center,
-                    spacing: 6,
-                    children: [
-                      SegmentedButton<String>(
-                        showSelectedIcon: false,
-                        style: SegmentedButton.styleFrom(
-                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                          visualDensity: VisualDensity.compact,
-                        ),
-                        segments: const [
-                          ButtonSegment(value: 'sky', label: Text('Sky plot')),
-                          ButtonSegment(
-                            value: 'world',
-                            label: Text('World map'),
-                          ),
-                        ],
-                        selected: {_plot},
-                        onSelectionChanged: (selected) =>
-                            _saveDisplayPreferences(plot: selected.single),
-                      ),
-                      if ((displayed?['at'] ?? previewTime)
-                          case final String time)
-                        Text(
-                          _utcLabel(time),
-                          style: const TextStyle(color: _muted, fontSize: 11),
-                        ),
-                    ],
-                  ),
-                  const SizedBox(height: 5),
-                  if (_plot == 'world')
-                    WorldPlot(
-                      name: displayedSatellite?.name ?? _name,
-                      comment: _amsatComments.forName(
-                        displayedName,
-                        fallback: displayedSatellite?.name,
-                      ),
-                      latitude: displayed?['satelliteLatitudeDeg'] as num?,
-                      longitude: displayed?['satelliteLongitudeDeg'] as num?,
-                      observerLatitude: _observerPosition?.latitude,
-                      observerLongitude: _observerPosition?.longitude,
-                      heightKm: displayed?['satelliteHeightKm'] as num?,
-                      track: displayed?['groundTrack'] as List? ?? const [],
-                      sun: displayed?['sun'] as List?,
-                      moon: displayed?['moon'] as List?,
-                      layers: _mapLayers,
-                      basemap: _basemap,
-                      view: _mapView,
-                      onDisplayChanged: (view, layers, basemap) =>
-                          _saveDisplayPreferences(
-                            mapView: view,
-                            mapLayers: layers,
-                            basemap: basemap,
-                          ),
-                    )
-                  else
-                    SizedBox(
-                      height: 245,
-                      width: double.infinity,
-                      child: SkyPlot(
-                        trail: _trail,
-                        target: point,
-                        markers: markers,
-                      ),
-                    ),
-                ],
-              ),
-            );
-            final controls = _controls(sample);
             if (constraints.maxWidth < 610) {
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -2372,16 +2581,119 @@ class _StationScreenState extends State<StationScreen> {
     );
   }
 
+  Widget _mobileWorkspace(
+    BoxConstraints constraints, {
+    required Widget summary,
+    required Widget controls,
+    required Widget chart,
+    required Widget hardware,
+  }) {
+    const destinations = [
+      (Icons.schedule, 'Pass'),
+      (Icons.satellite_alt_outlined, 'Satellites'),
+      (Icons.map_outlined, 'Map'),
+      (Icons.settings_input_antenna, 'Station'),
+    ];
+    void navigate(int index) {
+      FocusScope.of(context).unfocus();
+      setState(() => _mobileTab = _MobileTab.values[index]);
+    }
+
+    final pages = [
+      ListView(
+        key: const PageStorageKey('mobile-pass'),
+        children: [summary, const SizedBox(height: 8), controls],
+      ),
+      _catalog(mobile: true),
+      ListView(key: const PageStorageKey('mobile-map'), children: [chart]),
+      ListView(
+        key: const PageStorageKey('mobile-station'),
+        children: [
+          if (_stationLocation case final location?)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(4, 4, 4, 8),
+              child: Text(
+                'Observer · $location',
+                style: const TextStyle(color: _muted),
+              ),
+            ),
+          hardware,
+          const SizedBox(height: 8),
+          OutlinedButton.icon(
+            style: OutlinedButton.styleFrom(minimumSize: const Size(0, 48)),
+            onPressed: _canEditSettings ? _settings : null,
+            icon: const Icon(Icons.settings_outlined),
+            label: const Text('Station settings'),
+          ),
+        ],
+      ),
+    ];
+    final content = IndexedStack(
+      index: _mobileTab.index,
+      sizing: StackFit.expand,
+      children: [
+        for (final (index, page) in pages.indexed)
+          TickerMode(
+            enabled: index == _mobileTab.index,
+            child: ExcludeFocus(
+              excluding: index != _mobileTab.index,
+              child: page,
+            ),
+          ),
+      ],
+    );
+    if (constraints.maxWidth >= 680 ||
+        (constraints.maxWidth >= 540 && constraints.maxHeight < 420)) {
+      return Row(
+        children: [
+          NavigationRail(
+            groupAlignment: -1,
+            scrollable: true,
+            backgroundColor: _background,
+            labelType: NavigationRailLabelType.all,
+            selectedIndex: _mobileTab.index,
+            onDestinationSelected: navigate,
+            destinations: [
+              for (final (icon, label) in destinations)
+                NavigationRailDestination(icon: Icon(icon), label: Text(label)),
+            ],
+          ),
+          const SizedBox(width: 10),
+          Expanded(child: content),
+        ],
+      );
+    }
+    return Column(
+      children: [
+        Expanded(child: content),
+        NavigationBar(
+          backgroundColor: _surface,
+          selectedIndex: _mobileTab.index,
+          onDestinationSelected: navigate,
+          labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
+          destinations: [
+            for (final (icon, label) in destinations)
+              NavigationDestination(icon: Icon(icon), label: label),
+          ],
+        ),
+      ],
+    );
+  }
+
   Widget _rotatorPanel(StationMessage? target) {
     final antenna = _antennaPosition;
+    final mobile = widget.remoteActions != null;
+    final viewOnly = mobile && !_stationControlAllowed;
     final canReturnHome =
         _ready &&
         (_homing ||
             (!_busy && !_savingSettings && antenna != null && !_antennaAtHome));
     final buttonStyle = TextButton.styleFrom(
-      visualDensity: VisualDensity.compact,
-      minimumSize: const Size(0, 28),
-      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      visualDensity: mobile ? VisualDensity.standard : VisualDensity.compact,
+      minimumSize: Size(0, mobile ? 48 : 28),
+      tapTargetSize: mobile
+          ? MaterialTapTargetSize.padded
+          : MaterialTapTargetSize.shrinkWrap,
     );
     return _Panel(
       child: Column(
@@ -2407,6 +2719,11 @@ class _StationScreenState extends State<StationScreen> {
               '${_antennaAtHome ? ' · Home' : ''}',
               style: const TextStyle(color: _accent),
             )
+          else if (mobile && _antennaError != null)
+            Text(
+              'Antenna position unavailable. $_antennaError',
+              style: const TextStyle(color: _hardwareError),
+            )
           else if (_antennaError case final error?)
             Tooltip(
               message: error,
@@ -2414,6 +2731,11 @@ class _StationScreenState extends State<StationScreen> {
                 'Antenna position unavailable',
                 style: TextStyle(color: _hardwareError),
               ),
+            )
+          else if (viewOnly)
+            const Text(
+              'Take control to read the antenna position.',
+              style: TextStyle(color: _muted),
             )
           else
             const Text(
@@ -2442,7 +2764,18 @@ class _StationScreenState extends State<StationScreen> {
             if (cable['neutralAzimuthDeg'] case final num neutral
                 when cable['clockwiseDeg'] is num &&
                     cable['counterclockwiseDeg'] is num &&
-                    cable['cableOffsetDeg'] == null)
+                    cable['cableOffsetDeg'] == null) ...[
+              if (mobile)
+                if (viewOnly)
+                  const Text('Take control to confirm the cable reference.')
+                else if (antenna == null)
+                  const Text(
+                    'A position reading is required before confirmation.',
+                  )
+                else if (_busy || _homing)
+                  const Text(
+                    'Confirmation is available when the antenna is idle.',
+                  ),
               TextButton(
                 style: buttonStyle,
                 onPressed: !_ready || _busy || _homing || antenna == null
@@ -2450,6 +2783,7 @@ class _StationScreenState extends State<StationScreen> {
                     : () => _confirmCableReference(neutral),
                 child: const Text('Confirm untwisted heading'),
               ),
+            ],
           ],
           if (_rotatorNotice case final notice?) ...[
             const SizedBox(height: 2),
@@ -2463,10 +2797,14 @@ class _StationScreenState extends State<StationScreen> {
   Widget _configureHardware(String daemon, {String? model, int? modelId}) =>
       TextButton(
         style: TextButton.styleFrom(
-          visualDensity: VisualDensity.compact,
-          minimumSize: const Size(0, 28),
+          visualDensity: widget.remoteActions == null
+              ? VisualDensity.compact
+              : VisualDensity.standard,
+          minimumSize: Size(0, widget.remoteActions == null ? 28 : 48),
           padding: EdgeInsets.zero,
-          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+          tapTargetSize: widget.remoteActions == null
+              ? MaterialTapTargetSize.shrinkWrap
+              : MaterialTapTargetSize.padded,
         ),
         onPressed: _canEditSettings
             ? () => _settings(configureDaemon: daemon)
@@ -2484,6 +2822,7 @@ class _StationScreenState extends State<StationScreen> {
       );
 
   Widget _radioPanel(StationMessage? sample) {
+    final mobile = widget.remoteActions != null;
     final status = _radioStatus;
     final liveSample = _busy ? sample : null;
     final vfos = <String, StationMessage>{
@@ -2524,18 +2863,23 @@ class _StationScreenState extends State<StationScreen> {
         children: [
           const _Heading('Radio'),
           if (error != null) ...[
-            Tooltip(
-              message: error,
-              child: Text(
-                portUnavailable ? error : 'Radio CAT not responding',
-                style: const TextStyle(color: _hardwareError),
+            if (mobile)
+              Text(error, style: const TextStyle(color: _hardwareError))
+            else
+              Tooltip(
+                message: error,
+                child: Text(
+                  portUnavailable ? error : 'Radio CAT not responding',
+                  style: const TextStyle(color: _hardwareError),
+                ),
               ),
-            ),
             _configureHardware('rigctld'),
           ] else if (vfos.isEmpty)
-            const Text(
-              'Reading radio settings…',
-              style: TextStyle(color: _muted),
+            Text(
+              mobile && !_stationControlAllowed
+                  ? 'Take control to read radio settings.'
+                  : 'Reading radio settings…',
+              style: const TextStyle(color: _muted),
             )
           else ...[
             if (status?['model'] case final String model)
@@ -2818,7 +3162,7 @@ class _Panel extends StatelessWidget {
     color: _surface,
     clipBehavior: Clip.antiAlias,
     shape: RoundedRectangleBorder(
-      side: const BorderSide(color: _line),
+      side: BorderSide(color: Theme.of(context).colorScheme.outlineVariant),
       borderRadius: BorderRadius.circular(12),
     ),
     child: Padding(
@@ -2833,11 +3177,9 @@ class _Heading extends StatelessWidget {
   final String title;
 
   @override
-  Widget build(BuildContext context) => Text(
-    title,
-    style: Theme.of(
-      context,
-    ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.w600),
+  Widget build(BuildContext context) => Semantics(
+    header: true,
+    child: Text(title, style: Theme.of(context).textTheme.titleMedium),
   );
 }
 
@@ -2849,46 +3191,52 @@ class _Status extends StatelessWidget {
   Widget build(BuildContext context) => Container(
     padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
     decoration: BoxDecoration(
-      border: Border.all(color: _line),
+      border: Border.all(color: Theme.of(context).colorScheme.outline),
       borderRadius: BorderRadius.circular(18),
     ),
     child: Text(
       label,
-      style: const TextStyle(
-        color: _accent,
+      style: Theme.of(context).textTheme.labelMedium?.copyWith(
+        color: Theme.of(context).colorScheme.primary,
         fontWeight: FontWeight.w600,
-        fontSize: 12,
       ),
     ),
   );
 }
 
 class _Metric extends StatelessWidget {
-  const _Metric(this.label, this.value, {this.offline = false});
+  const _Metric(
+    this.label,
+    this.value, {
+    this.offline = false,
+    this.wrap = false,
+  });
   final String label;
   final String value;
   final bool offline;
+  final bool wrap;
 
   @override
   Widget build(BuildContext context) {
+    final reading = Text(
+      value,
+      style: TextStyle(
+        color: offline ? _warning : null,
+        fontSize: 19,
+        fontWeight: FontWeight.w600,
+        fontFeatures: const [FontFeature.tabularFigures()],
+      ),
+    );
     final panel = _Panel(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
           Text(label, style: const TextStyle(color: _muted, fontSize: 12)),
           const SizedBox(height: 3),
-          FittedBox(
-            fit: BoxFit.scaleDown,
-            child: Text(
-              value,
-              style: TextStyle(
-                color: offline ? _warning : null,
-                fontSize: 19,
-                fontWeight: FontWeight.w600,
-                fontFeatures: [FontFeature.tabularFigures()],
-              ),
-            ),
-          ),
+          if (wrap)
+            reading
+          else
+            FittedBox(fit: BoxFit.scaleDown, child: reading),
         ],
       ),
     );

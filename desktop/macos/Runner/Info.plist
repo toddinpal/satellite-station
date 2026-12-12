@@ -28,6 +28,8 @@
 	<string>$(PRODUCT_COPYRIGHT)</string>
 	<key>NSMainNibFile</key>
 	<string>MainMenu</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Use this Mac’s location to fill in the station’s observer coordinates.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

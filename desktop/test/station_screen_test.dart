@@ -4,6 +4,8 @@ import 'dart:ui'
     show FragmentProgram, ImageByteFormat, PictureRecorder, PointerDeviceKind;
 import 'package:flutter/gestures.dart' show PointerScrollEvent;
 
+import 'package:flutter/foundation.dart'
+    show TargetPlatform, debugDefaultTargetPlatformOverride;
 import 'package:flutter/services.dart';
 import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -22,11 +24,13 @@ class TestConnection implements StationConnection {
     this.cableWrap,
     this.issAlternatives,
     this.displayPreferences,
+    this.phoneObserver,
   });
 
   final StationMessage? cableWrap;
   final List<StationMessage>? issAlternatives;
   final StationMessage? displayPreferences;
+  final StationMessage? phoneObserver;
   final _events = StreamController<StationMessage>.broadcast();
   final sent = <StationMessage>[];
 
@@ -37,6 +41,7 @@ class TestConnection implements StationConnection {
   Future<void> start() async => show({
     'type': 'ready',
     'canRestartHamlib': true,
+    if (phoneObserver != null) 'observer': phoneObserver,
     if (cableWrap != null) 'cableWrap': cableWrap,
     'location': {
       'latitudeDeg': 39.7392,
@@ -94,6 +99,110 @@ class TestConnection implements StationConnection {
 }
 
 void main() {
+  testWidgets('phone opens on Pass and keeps station actions across tabs', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(384, 812));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final connection = TestConnection(
+      cableWrap: {
+        'neutralAzimuthDeg': 0,
+        'clockwiseDeg': 180,
+        'counterclockwiseDeg': 180,
+        'message': 'Check the cable reference.',
+      },
+    );
+    await tester.pumpWidget(
+      StationApp(
+        connection: connection,
+        remoteActions: const Text('Persistent receive controls'),
+      ),
+    );
+    await tester.pump();
+
+    final navigation = find.byType(NavigationBar);
+    Finder tab(String label) =>
+        find.descendant(of: navigation, matching: find.text(label));
+
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 0);
+    expect(
+      find.byKey(const ValueKey('selected-satellite-panel')),
+      findsOneWidget,
+    );
+    expect(find.text('Antenna rotator'), findsNothing);
+
+    await tester.tap(tab('Satellites'));
+    await tester.pumpAndSettle();
+    expect(find.text('Upcoming AOS'), findsOneWidget);
+    await tester.tap(find.text('SO-50 FM'));
+    await tester.pumpAndSettle();
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 0);
+    expect(find.text('SO-50 FM'), findsOneWidget);
+
+    await tester.tap(tab('Map'));
+    await tester.pumpAndSettle();
+    expect(find.byType(SkyPlot), findsOneWidget);
+    expect(tester.widget<SkyPlot>(find.byType(SkyPlot)).markerTargetSize, 48);
+    expect(find.text('Persistent receive controls'), findsOneWidget);
+
+    connection.show({
+      'type': 'rotatorPosition',
+      'requestId': 1,
+      'message': 'rotctld timed out.',
+      'cableWrap': connection.cableWrap,
+    });
+    await tester.pump();
+    await tester.tap(tab('Station'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('rotctld timed out.'), findsOneWidget);
+    expect(
+      find.text('A position reading is required before confirmation.'),
+      findsOneWidget,
+    );
+    expect(find.text('Persistent receive controls'), findsOneWidget);
+    expect(find.text('Confirm untwisted heading'), findsOneWidget);
+  });
+
+  testWidgets('mobile rails and tabs fit short layouts with enlarged text', (
+    tester,
+  ) async {
+    final connection = TestConnection();
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+    addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+    for (final (size, adaptiveNavigation) in [
+      (const Size(320, 580), NavigationBar),
+      (const Size(800, 360), NavigationRail),
+      (const Size(834, 1194), NavigationRail),
+    ]) {
+      await tester.binding.setSurfaceSize(size);
+      await tester.pumpWidget(
+        StationApp(
+          connection: connection,
+          remoteActions: const Text('Persistent receive controls'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.byType(adaptiveNavigation), findsOneWidget);
+      expect(
+        MediaQuery.textScalerOf(
+          tester.element(find.byType(adaptiveNavigation)),
+        ).scale(10),
+        15,
+      );
+      for (final label in ['Pass', 'Satellites', 'Map', 'Station']) {
+        final tab = find.descendant(
+          of: find.byType(adaptiveNavigation),
+          matching: find.text(label),
+        );
+        await tester.ensureVisible(tab);
+        await tester.tap(tab);
+        await tester.pumpAndSettle();
+        expect(tester.takeException(), isNull, reason: '$label at $size');
+      }
+    }
+  });
+
   test('round map bundles its shader and world texture', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
     final program = await FragmentProgram.fromAsset('shaders/round_world.frag');
@@ -494,10 +603,20 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('Observer'));
     await tester.pumpAndSettle();
+    expect(find.text('Maidenhead grid · DM79MR'), findsOneWidget);
     await tester.enterText(
       find.widgetWithText(TextFormField, 'Latitude'),
       '40.25',
     );
+    await tester.pumpAndSettle();
+    expect(find.text('Maidenhead grid · DN70MG'), findsOneWidget);
+    final longitude = find.widgetWithText(TextFormField, 'Longitude');
+    await tester.enterText(longitude, '-181');
+    await tester.pumpAndSettle();
+    expect(find.text('Maidenhead grid · —'), findsOneWidget);
+    await tester.enterText(longitude, '-104.9903');
+    await tester.pumpAndSettle();
+    expect(find.text('Maidenhead grid · DN70MG'), findsOneWidget);
     await tester.tap(find.text('Hamlib'));
     await tester.pumpAndSettle();
     expect(find.text('rigctld Hamlib model ID'), findsOneWidget);
@@ -622,6 +741,181 @@ void main() {
     expect(bridge.sent.last['settings']['observer']['grid'], 'DM79MR');
     await tester.pumpWidget(const SizedBox());
   });
+
+  testWidgets(
+    'device location fills observer coordinates for review before saving',
+    (tester) async {
+      const channel = MethodChannel('flutter.baseflow.com/geolocator');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      var requests = 0;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => switch (call.method) {
+          'isLocationServiceEnabled' => true,
+          'checkPermission' => 0,
+          'requestPermission' => ++requests == 1 ? 0 : 2,
+          'getCurrentPosition' => {
+            'latitude': 40.123456,
+            'longitude': -105.654321,
+            'accuracy': 18.0,
+          },
+          _ => throw UnsupportedError(call.method),
+        },
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final bridge = TestConnection();
+      await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Station settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Observer'));
+      await tester.pumpAndSettle();
+
+      final button = find.text('Use device location');
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(
+        find.text(
+          'Allow location access in your device settings, then try again.',
+        ),
+        findsOneWidget,
+      );
+      expect(find.text('39.7392'), findsOneWidget);
+
+      await tester.tap(find.text('Maidenhead grid'));
+      await tester.pumpAndSettle();
+      await tester.tap(button);
+      await tester.pumpAndSettle();
+      expect(find.text('Device location · ±18 m'), findsOneWidget);
+      expect(find.text('40.123456'), findsOneWidget);
+      expect(find.text('-105.654321'), findsOneWidget);
+      expect(find.text('Maidenhead grid · DN70EC'), findsOneWidget);
+      expect(
+        bridge.sent.where((event) => event['command'] == 'saveStationSettings'),
+        isEmpty,
+      );
+
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+      expect(bridge.sent.last['command'], 'saveStationSettings');
+      expect(bridge.sent.last['settings']['observer'], {
+        'latitudeDeg': 40.123456,
+        'longitudeDeg': -105.654321,
+        'heightM': 1600,
+      });
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'phone saves its device location to the shared station on Apply',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      const channel = MethodChannel('flutter.baseflow.com/geolocator');
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        channel,
+        (call) async => switch (call.method) {
+          'isLocationServiceEnabled' => true,
+          'checkPermission' => 2,
+          'getCurrentPosition' => {
+            'latitude': 40.123456,
+            'longitude': -105.654321,
+            'accuracy': 12.0,
+          },
+          _ => throw UnsupportedError(call.method),
+        },
+      );
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final bridge = TestConnection(
+        phoneObserver: {
+          'latitudeDeg': 39.7392,
+          'longitudeDeg': -104.9903,
+          'heightM': 1600,
+        },
+      );
+      await tester.pumpWidget(
+        StationApp(connection: bridge, remoteActions: const SizedBox()),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(
+        find.descendant(
+          of: find.byType(NavigationBar),
+          matching: find.text('Station'),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(find.text('Station settings'));
+      await tester.tap(find.text('Station settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Observer'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use device location'));
+      await tester.pumpAndSettle();
+      expect(find.text('40.123456'), findsOneWidget);
+      expect(find.text('Maidenhead grid · DN70EC'), findsOneWidget);
+      expect(
+        bridge.sent.where((event) => event['command'] == 'saveObserver'),
+        isEmpty,
+      );
+      await tester.tap(find.text('Apply'));
+      await tester.pumpAndSettle();
+      const observer = {
+        'latitudeDeg': 40.123456,
+        'longitudeDeg': -105.654321,
+        'heightM': 1600,
+      };
+      expect(bridge.sent.last, {'command': 'saveObserver', ...observer});
+      bridge.show({
+        'type': 'stationObserver',
+        'observer': observer,
+        'location': {...observer, 'grid': 'DN70EC'},
+      });
+      await tester.pumpAndSettle();
+      expect(find.textContaining('Grid DN70EC'), findsOneWidget);
+      expect(bridge.sent.last['command'], 'preview');
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'Windows location failure shows recovery steps and opens Settings',
+    (tester) async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.windows;
+      addTearDown(() => debugDefaultTargetPlatformOverride = null);
+      const channel = MethodChannel('flutter.baseflow.com/geolocator');
+      final calls = <String>[];
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        calls.add(call.method);
+        return switch (call.method) {
+          'isLocationServiceEnabled' => true,
+          'requestPermission' => throw PlatformException(code: 'UNKNOWN_ERROR'),
+          'openLocationSettings' => true,
+          _ => throw UnsupportedError(call.method),
+        };
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final bridge = TestConnection();
+      await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Station settings'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Observer'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Use device location'));
+      await tester.pumpAndSettle();
+      expect(
+        find.textContaining('set Geolocation Service to Manual'),
+        findsOneWidget,
+      );
+      await tester.tap(find.text('Open Windows location settings'));
+      await tester.pumpAndSettle();
+      expect(calls.last, 'openLocationSettings');
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   testWidgets(
     'catalog browsing keeps the active satellite and selects the next',
@@ -902,6 +1196,8 @@ void main() {
     expect(tester.widget<Text>(countdown).data, isNot(firstCountdown));
 
     tester.view.physicalSize = const Size(390, 844);
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('narrow-catalog-toggle')));
     await tester.pumpAndSettle();
     await tester.tap(find.text('Upcoming AOS'));
     await tester.pumpAndSettle();

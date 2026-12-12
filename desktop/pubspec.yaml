@@ -1,7 +1,7 @@
 name: satellite_station
 description: Satellite pass tracking and Hamlib station control.
 publish_to: none
-version: 0.3.0+10
+version: 0.3.5+15
 
 environment:
   sdk: ^3.12.0
@@ -11,6 +11,7 @@ dependencies:
     sdk: flutter
   crypto: 3.0.7
   flutter_map: ^8.3.2
+  geolocator: ^14.2.0
   latlong2: ^0.9.1
   material_ui: ^1.11.1
   mobile_scanner: ^7.5.0
@@ -31,5 +32,10 @@ flutter:
     - assets/basic-world-geographic.png
     - assets/black-marble-geographic.png
     - assets/black-marble-mercator.png
+    - assets/fonts/OFL.txt
+  fonts:
+    - family: Inter
+      fonts:
+        - asset: assets/fonts/Inter.ttf
   shaders:
     - shaders/round_world.frag

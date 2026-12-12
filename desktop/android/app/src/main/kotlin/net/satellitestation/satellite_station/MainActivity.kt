@@ -1,21 +1,83 @@
 package net.satellitestation.satellite_station
 
+import android.Manifest
+import android.content.pm.PackageManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.MediaRecorder
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executors
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 class MainActivity : FlutterActivity() {
     private val playback = Executors.newSingleThreadExecutor()
     private var track: AudioTrack? = null
+    private val recording = Executors.newSingleThreadExecutor()
+    private var microphone: AudioRecord? = null
     private val sampleRate = 24_000
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/voice_microphone")
+            .setMethodCallHandler { call, result ->
+                if (call.method == "permission") {
+                    val allowed = checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                    if (!allowed) requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 49)
+                    result.success(allowed)
+                    return@setMethodCallHandler
+                }
+                recording.execute {
+                    try {
+                        when (call.method) {
+                            "start" -> {
+                                check(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                    "Allow the microphone to use PTT."
+                                }
+                                stopMicrophone()
+                                val minimum = AudioRecord.getMinBufferSize(
+                                    sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT,
+                                )
+                                check(minimum > 0) { "The phone microphone could not open." }
+                                val input = AudioRecord(
+                                    MediaRecorder.AudioSource.VOICE_COMMUNICATION, sampleRate, AudioFormat.CHANNEL_IN_MONO,
+                                    AudioFormat.ENCODING_PCM_16BIT, maxOf(minimum, 9600),
+                                )
+                                microphone = input
+                                check(input.state == AudioRecord.STATE_INITIALIZED) { "The microphone could not start." }
+                                input.startRecording()
+                                result.success(null)
+                            }
+                            "read" -> {
+                                val input = checkNotNull(microphone) { "PTT microphone is closed." }
+                                val samples = ShortArray(sampleRate / 10)
+                                var copied = 0
+                                while (copied < samples.size) {
+                                    val count = input.read(samples, copied, samples.size - copied, AudioRecord.READ_BLOCKING)
+                                    check(count > 0) { "Microphone audio was interrupted." }
+                                    copied += count
+                                }
+                                val bytes = ByteBuffer.allocate(samples.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+                                bytes.asShortBuffer().put(samples)
+                                result.success(bytes.array())
+                            }
+                            "stop" -> {
+                                stopMicrophone()
+                                result.success(null)
+                            }
+                            else -> result.notImplemented()
+                        }
+                    } catch (error: Exception) {
+                        stopMicrophone()
+                        result.error("voice_microphone", error.message, null)
+                    }
+                }
+            }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/pairing")
             .setMethodCallHandler { call, result ->
                 try {
@@ -95,6 +157,14 @@ class MainActivity : FlutterActivity() {
             }
     }
 
+    private fun stopMicrophone() {
+        microphone?.let { input ->
+            microphone = null
+            if (input.recordingState == AudioRecord.RECORDSTATE_RECORDING) input.stop()
+            input.release()
+        }
+    }
+
     private fun stopAudio() {
         track?.let { output ->
             track = null
@@ -107,6 +177,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/voice_microphone")
+            .setMethodCallHandler(null)
+        recording.execute { stopMicrophone() }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/pairing")
             .setMethodCallHandler(null)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/receive_audio")

@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { restartWindowsHamlib } from "../dist/windows-hamlib-restart.js";
+import { restartHamlibDaemon } from "../dist/hamlib-daemons.js";
 
 test("Windows Restart verifies the listener, preserves its arguments and replaces only that process",
   { skip: process.platform !== "win32", timeout: 38_000 }, async (t) => {
@@ -69,4 +70,73 @@ test("Windows Restart verifies the listener, preserves its arguments and replace
     const next = await identify();
     assert.notEqual(next.pid, original.pid);
     assert.deepEqual(next.args, args);
+  });
+
+test("Restart replaces a verified stalled rotctld and leaves a different serial device alone",
+  { skip: process.platform !== "win32", timeout: 38_000 }, async (t) => {
+    const folder = await mkdtemp(join(tmpdir(), "satellite rotator restart "));
+    const executable = join(folder, "rotctld.exe");
+    const fixture = join(folder, "stalled fixture.cjs");
+    const reserve = createServer().listen(0, "127.0.0.1");
+    await once(reserve, "listening");
+    const address = { host: "127.0.0.1", port: reserve.address().port };
+    reserve.close();
+    await once(reserve, "close");
+    await copyFile(process.execPath, executable);
+    await writeFile(fixture, [
+      'const { createServer } = require("node:net");',
+      'const { existsSync, writeFileSync } = require("node:fs");',
+      'const { join } = require("node:path");',
+      'const args = process.argv.slice(2);',
+      'const serial = args[args.indexOf("-r") + 1];',
+      'const marker = join(__dirname, serial + ".started");',
+      'if (!existsSync(marker)) {',
+      '  writeFileSync(marker, "");',
+      '  setInterval(() => {}, 1000);',
+      '  console.log("stalled");',
+      '} else {',
+      '  createServer(socket => socket.end(String(process.pid)))',
+      '    .listen(Number(args[args.indexOf("-t") + 1]), "127.0.0.1");',
+      '}',
+    ].join("\n"));
+    const launch = (serial) => spawn(executable, [fixture, "-r", serial, "-T", address.host,
+      "-t", String(address.port)], { windowsHide: true, stdio: ["ignore", "pipe", "inherit"] });
+    const ghost = launch("COM601");
+    const unrelated = launch("COM602");
+    const exited = once(ghost, "exit");
+    let replacement;
+    t.after(async () => {
+      for (const processId of [ghost.pid, unrelated.pid, replacement]) {
+        if (processId) {
+          try { process.kill(processId); } catch { /* Already stopped. */ }
+        }
+      }
+      for (const file of ["stalled fixture.cjs", "COM601.started", "COM602.started", "rotctld-startup.log",
+        "rotctld-startup.log.out", "rotctld.exe"]) {
+        for (let attempt = 0; ; attempt++) {
+          try { await unlink(join(folder, file)); break; }
+          catch (error) {
+            if (error.code === "ENOENT") break;
+            if (attempt === 10) throw error;
+            await delay(100);
+          }
+        }
+      }
+      await rmdir(folder);
+    });
+    await Promise.all([once(ghost.stdout, "data"), once(unrelated.stdout, "data")]);
+    const settings = { autoStart: true, executable, serial: "COM601", model: 603, baud: 115200 };
+    assert.equal(await restartHamlibDaemon("rotctld", settings, address, join(folder, "station.json"),
+      AbortSignal.timeout(30_000)), "restarted");
+    await exited;
+    replacement = await new Promise((resolve, reject) => {
+      const socket = createConnection(address);
+      let raw = "";
+      socket.setEncoding("utf8").on("data", (part) => raw += part);
+      socket.on("error", reject);
+      socket.on("end", () => resolve(Number(raw)));
+    });
+    assert.ok(replacement > 0 && replacement !== ghost.pid);
+    assert.equal(unrelated.exitCode, null);
+    assert.equal(unrelated.signalCode, null);
   });

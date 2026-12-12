@@ -219,6 +219,9 @@ export function upcomingPasses(profile: LiveProfile, records: unknown[], nowMs: 
   return { rows, unavailable };
 }
 
+const pendingCatalogs = new Map<string, Promise<OrbitalData>>();
+const catalogFailures = new Map<string, { error: unknown; retryAtMs: number }>();
+
 export class OrbitSource {
   constructor(
     private readonly cacheDirectory: URL,
@@ -250,12 +253,48 @@ export class OrbitSource {
 
   async refreshCatalog(signal: AbortSignal, automatic = false) {
     if (this.localFile) throw new Error("The orbital catalog is a local file.");
+    const key = new URL(this.catalogKey, this.cacheDirectory).href;
+    if (automatic) {
+      const pending = pendingCatalogs.get(key);
+      if (pending) {
+        await pending;
+        signal.throwIfAborted();
+        return;
+      }
+    }
     await this.load(this.catalogKey, signal, automatic ? "automatic" : "manual");
+    catalogFailures.delete(key);
   }
 
-  async catalog(signal: AbortSignal): Promise<unknown[]> {
+  async cachedCatalog(signal: AbortSignal): Promise<unknown[]> {
+    signal.throwIfAborted();
+    const cached = this.localFile ? await this.readLocal(this.localFile) : await this.readCache(this.catalogKey, true);
+    signal.throwIfAborted();
+    return cached?.records ?? [];
+  }
+
+  async catalog(signal: AbortSignal, cacheFirst = false): Promise<unknown[]> {
     if (this.localFile) return (await this.readLocal(this.localFile)).records;
-    return (await this.load(this.catalogKey, signal)).records;
+    if (!cacheFirst) return (await this.load(this.catalogKey, signal)).records;
+    const cached = await this.cachedCatalog(signal);
+    if (cached.length) return cached;
+    // Changing catalog tabs cancels the prediction, but the next view can use the same download.
+    const key = new URL(this.catalogKey, this.cacheDirectory).href;
+    let pending = pendingCatalogs.get(key);
+    if (!pending) {
+      const failure = catalogFailures.get(key);
+      if (failure && Date.now() < failure.retryAtMs) throw failure.error;
+      pending = this.load(this.catalogKey, AbortSignal.timeout(15_000))
+        .catch((error: unknown) => {
+          catalogFailures.set(key, { error, retryAtMs: Date.now() + ORBIT_RETRY_REFRESH_MS });
+          throw error;
+        })
+        .finally(() => pendingCatalogs.delete(key));
+      pendingCatalogs.set(key, pending);
+    }
+    const result = await pending;
+    signal.throwIfAborted();
+    return result.records;
   }
 
   async satellite(noradId: number, signal: AbortSignal): Promise<LiveElements> {
@@ -387,7 +426,8 @@ export class OrbitSource {
 }
 
 export class MergedOrbitSource {
-  constructor(private readonly sources: OrbitSource[], private readonly onDownload: (timing?: CatalogTiming) => void) {}
+  constructor(private readonly sources: OrbitSource[], private readonly onDownload: (timing?: CatalogTiming) => void,
+    private readonly groupCatalog?: OrbitSource) {}
 
   get catalogProvider() {
     return this.sources.map((source) => source.catalogProvider).join(" + ");
@@ -411,10 +451,26 @@ export class MergedOrbitSource {
     if (errors.length) throw new Error(errors.join("\n"));
   }
 
-  async catalog(signal: AbortSignal) {
-    const results = await Promise.allSettled(this.sources.map((source) => source.catalog(signal)));
+  async catalog(signal: AbortSignal, cacheFirst = false) {
+    if (cacheFirst) {
+      const cached = await Promise.allSettled(this.sources.map((source) => source.cachedCatalog(signal)));
+      signal.throwIfAborted();
+      const available = cached.flatMap((result) => result.status === "fulfilled" ? result.value : []);
+      const selected = newestCatalog(available, Date.now());
+      if (selected.length) {
+        const groupCache = this.groupCatalog && cached[this.sources.indexOf(this.groupCatalog)];
+        if (!this.groupCatalog || (groupCache?.status === "fulfilled" && groupCache.value.length)) return selected;
+        const group = await this.groupCatalog.catalog(signal, true).catch(() => []);
+        signal.throwIfAborted();
+        if (group.length) this.onDownload(await this.catalogTiming());
+        return newestCatalog([...selected, ...group], Date.now());
+      }
+    }
+    const previous = await this.catalogTiming();
+    const results = await Promise.allSettled(this.sources.map((source) => source.catalog(signal, cacheFirst)));
     signal.throwIfAborted();
-    this.onDownload(await this.catalogTiming());
+    const current = await this.catalogTiming();
+    if (current?.downloadedAtMs !== previous?.downloadedAtMs) this.onDownload(current);
     const records = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
     const selected = newestCatalog(records, Date.now());
     if (!selected.length) throw new Error("No enabled Keplerian source returned usable orbital elements.");
@@ -422,9 +478,11 @@ export class MergedOrbitSource {
   }
 
   async satellite(noradId: number, signal: AbortSignal): Promise<LiveElements> {
+    const previous = await this.catalogTiming();
     const results = await Promise.allSettled(this.sources.map((source) => source.satellite(noradId, signal)));
     signal.throwIfAborted();
-    this.onDownload(await this.catalogTiming());
+    const current = await this.catalogTiming();
+    if (current?.downloadedAtMs !== previous?.downloadedAtMs) this.onDownload(current);
     const candidates = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
     const latest = candidates.sort((a, b) => b.epochMs - a.epochMs)[0];
     if (!latest) throw new Error("No enabled Keplerian source has current elements for NORAD " + noradId + ".");

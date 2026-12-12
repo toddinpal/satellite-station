@@ -1,11 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { rename, rm, writeFile } from "node:fs/promises";
-import { radiansToDegrees } from "satellite.js";
 import { amsatHeardMaxHours } from "./amsat-status.js";
 import { FT817_TX_UPDATE_SECONDS, receiveVfos, type HamlibEndpoint } from "./hamlib.js";
 import { maidenheadCenter, maidenheadGrid } from "./location.js";
 import { orbitProviderLabels, type CustomOrbitSource } from "./orbits.js";
-import { numberInRange, parseLiveProfile, readJson, type LiveProfile } from "./profile.js";
+import { numberInRange, parseLiveProfile, readJson } from "./profile.js";
 
 export function endpoint(value: unknown, label: string): HamlibEndpoint | undefined {
   if (value === undefined || value === "") return undefined;
@@ -156,19 +155,16 @@ function preferences(value: unknown) {
   };
 }
 
-export function stationLocation(profile: LiveProfile) {
-  const latitudeDeg = radiansToDegrees(profile.observer.latitude);
-  const longitudeDeg = radiansToDegrees(profile.observer.longitude);
-  return { latitudeDeg, longitudeDeg, grid: maidenheadGrid(latitudeDeg, longitudeDeg) };
-}
-
 function state(data: Record<string, unknown>) {
   const profile = parseLiveProfile(data);
   const observer = object(data.observer, "Observer");
-  return { profile, settings: {
+  // The validated degree values avoid rounding across a grid boundary on a radians round trip.
+  const latitudeDeg = observer.latitudeDeg as number;
+  const longitudeDeg = observer.longitudeDeg as number;
+  return { profile, location: { latitudeDeg, longitudeDeg, grid: maidenheadGrid(latitudeDeg, longitudeDeg) }, settings: {
     observer: {
-      latitudeDeg: observer.latitudeDeg,
-      longitudeDeg: observer.longitudeDeg,
+      latitudeDeg,
+      longitudeDeg,
       heightM: observer.heightM,
     },
     rotator: profile.rotator,

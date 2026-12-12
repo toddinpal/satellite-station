@@ -116,12 +116,13 @@ test("FT-817 readback decodes physical frequency and rejects echoed commands", a
   }
 });
 
-test("FT-991 split verifies physical VFO modes and frequencies, pauses for PTT, and restores the original route", async (t) => {
+test("FT-991 split verifies physical VFOs and restores the radio after manual or remote voice PTT", async (t) => {
   let transmitting = false;
   let split = false;
   const frequencies = { VFOA: 437_800_000, VFOB: 7_074_000 };
   const modes = { VFOA: "LSB", VFOB: "PKTUSB" };
-  const modeCodes = { LSB: "1", USB: "2", PKTUSB: "C" };
+  const modeCodes = { LSB: "1", USB: "2", FM: "4", PKTUSB: "C" };
+  const audioMenus = { EX074: "0", EX077: "0" };
   const { port, seen } = await fakeHamlib(t, "1", (command) => {
     const [verb, vfo, value] = command.split(" ");
     if (command === "+\\dump_caps") {
@@ -129,6 +130,13 @@ test("FT-991 split verifies physical VFO modes and frequencies, pauses for PTT, 
     }
     if (command === "+\\send_raw ; TX;") return `Send raw answer: TX${Number(transmitting)};\nRPRT 0`;
     if (command === "+\\send_raw ; FT;") return `Send raw answer: FT${Number(split)};\nRPRT 0`;
+    const menu = /^\+\\send_raw ([;0]) (EX07[47])([01])?;$/.exec(command);
+    if (menu) {
+      const [, interaction, name, value] = menu;
+      if (interaction === ";") return `Send raw answer: ${name}${audioMenus[name]};\nRPRT 0`;
+      audioMenus[name] = value;
+      return "RPRT 0";
+    }
     if (command === "+\\send_raw ; IF;" || command === "+\\send_raw ; OI;") {
       const register = command.slice(-3, -1);
       const readVfo = register === "IF" ? "VFOA" : "VFOB";
@@ -151,6 +159,7 @@ test("FT-991 split verifies physical VFO modes and frequencies, pauses for PTT, 
       frequencies.VFOA += value === "LSB" ? 700 : -1400;
     }
     else if (verb === "S") split = value === "1";
+    else if (verb === "T") transmitting = value === "1";
     else return "RPRT -1";
     return "RPRT 0";
   });
@@ -173,9 +182,23 @@ test("FT-991 split verifies physical VFO modes and frequencies, pauses for PTT, 
     assert.equal(await radio.tuneSplit(435_640_110, 145_965_472, "USB", "LSB"), false);
     assert.deepEqual(seen.slice(beforePtt), ["+\\send_raw ; TX;"]);
     transmitting = false;
+    assert.ok(seen.every((command) => !/^(?:T |\\set_ptt)/.test(command)));
+
+    assert.equal(await radio.tuneSplit(437_794_300, 145_995_000, "FM", "FM"), true);
+    const voiceSignal = new AbortController().signal;
+    frequencies.VFOB += 1000;
+    await assert.rejects(radio.beginRemoteVoice("FM", voiceSignal), /confirm the programmed uplink/);
+    assert.equal(transmitting, false);
+    frequencies.VFOB -= 1000;
+    await radio.beginRemoteVoice("FM", voiceSignal);
+    assert.equal(transmitting, true);
+    assert.deepEqual(audioMenus, { EX074: "1", EX077: "1" });
+    await radio.endRemoteVoice({ host: "127.0.0.1", port });
+    assert.equal(transmitting, false);
+    assert.deepEqual(audioMenus, { EX074: "0", EX077: "0" });
+    assert.deepEqual(seen.filter((command) => command.startsWith("T ")), ["T VFOA 1", "T VFOA 0"]);
     await radio.restoreSplit();
     assert.equal(split, false);
-    assert.ok(seen.every((command) => !/^(?:T |\\set_ptt)/.test(command)));
   } finally {
     radio.close();
   }

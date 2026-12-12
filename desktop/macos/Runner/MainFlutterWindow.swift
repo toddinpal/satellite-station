@@ -2,6 +2,12 @@ import Cocoa
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
+  private var windowChannel: FlutterMethodChannel?
+
+  func openStationSettings() {
+    windowChannel?.invokeMethod("openSettings", arguments: nil)
+  }
+
   override func awakeFromNib() {
     let flutterViewController = FlutterViewController()
     let windowFrame = self.frame
@@ -13,6 +19,7 @@ class MainFlutterWindow: NSWindow {
     let windowChannel = FlutterMethodChannel(
       name: "satellite_station/window",
       binaryMessenger: flutterViewController.engine.binaryMessenger)
+    self.windowChannel = windowChannel
     windowChannel.setMethodCallHandler { [weak self] call, result in
       guard call.method == "setTitle" else {
         result(FlutterMethodNotImplemented)

@@ -44,6 +44,7 @@ class WorldPlot extends StatefulWidget {
     required this.basemap,
     required this.view,
     required this.onDisplayChanged,
+    this.touch = false,
   });
 
   final String? name;
@@ -60,6 +61,7 @@ class WorldPlot extends StatefulWidget {
   final Basemap basemap;
   final MapView view;
   final void Function(MapView, Set<MapLayer>, Basemap?) onDisplayChanged;
+  final bool touch;
 
   @override
   State<WorldPlot> createState() => _WorldPlotState();
@@ -114,13 +116,21 @@ class _WorldPlotState extends State<WorldPlot> {
                     child: Text(projection.label),
                   ),
               ],
-              child: _MapMenuLabel(widget.view.projection.label),
+              child: _MapMenuLabel(
+                widget.view.projection.label,
+                touch: widget.touch,
+              ),
             ),
             TextButton.icon(
               style: TextButton.styleFrom(
-                visualDensity: VisualDensity.compact,
+                visualDensity: widget.touch
+                    ? VisualDensity.standard
+                    : VisualDensity.compact,
                 padding: const EdgeInsets.symmetric(horizontal: 7),
-                tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                minimumSize: Size(0, widget.touch ? 48 : 32),
+                tapTargetSize: widget.touch
+                    ? MaterialTapTargetSize.padded
+                    : MaterialTapTargetSize.shrinkWrap,
               ),
               onPressed: () async {
                 final options = await showMapDisplayOptions(
@@ -179,6 +189,7 @@ class _WorldPlotState extends State<WorldPlot> {
                         moon: moon,
                         track: widget.track,
                         cityLights: cityLights,
+                        touch: widget.touch,
                       )
                   else
                     LayoutBuilder(
@@ -305,44 +316,57 @@ class _WorldPlotState extends State<WorldPlot> {
                               ],
                             ),
                             Positioned(
+                              left: widget.touch ? 5 : null,
                               right: 5,
                               top: 5,
-                              child: Builder(
-                                builder: (context) {
-                                  final camera = MapCamera.of(context);
-                                  // Keep the centering controls useful from the world view.
-                                  final centeredZoom = math.max(
-                                    camera.zoom,
-                                    overview + math.log(2.5) / math.ln2,
-                                  );
-                                  return WorldMapControls(
-                                    scale: math
-                                        .pow(2, camera.zoom - overview)
-                                        .toDouble(),
-                                    onZoomIn: () => _map.move(
-                                      camera.center,
-                                      math.min(maximum, camera.zoom + .678),
-                                    ),
-                                    onZoomOut: () => _map.move(
-                                      camera.center,
-                                      math.max(overview, camera.zoom - .678),
-                                    ),
-                                    onCenter: satellite == null
-                                        ? null
-                                        : () => _map.move(
-                                            _latLng(satellite),
-                                            centeredZoom,
-                                          ),
-                                    onCenterObserver: observer == null
-                                        ? null
-                                        : () => _map.move(
-                                            _latLng(observer),
-                                            centeredZoom,
-                                          ),
-                                    onReset: () =>
-                                        _map.move(const LatLng(0, 0), overview),
-                                  );
-                                },
+                              child: Align(
+                                alignment: Alignment.topRight,
+                                child: Builder(
+                                  builder: (context) {
+                                    final camera = MapCamera.of(context);
+                                    // Keep the centering controls useful from the world view.
+                                    final centeredZoom = math.max(
+                                      camera.zoom,
+                                      overview + math.log(2.5) / math.ln2,
+                                    );
+                                    return WorldMapControls(
+                                      touch: widget.touch,
+                                      scale: math
+                                          .pow(2, camera.zoom - overview)
+                                          .toDouble(),
+                                      onZoomIn: () => _map.move(
+                                        camera.center,
+                                        math.min(maximum, camera.zoom + .678),
+                                      ),
+                                      onZoomOut: () => _map.move(
+                                        camera.center,
+                                        math.max(overview, camera.zoom - .678),
+                                      ),
+                                      onCenter: satellite == null
+                                          ? null
+                                          : () => _map.move(
+                                              _latLng(satellite),
+                                              centeredZoom,
+                                            ),
+                                      onCenterObserver: observer == null
+                                          ? null
+                                          : () => _map.move(
+                                              _latLng(observer),
+                                              centeredZoom,
+                                            ),
+                                      onReset: () => _map.move(
+                                        const LatLng(0, 0),
+                                        overview,
+                                      ),
+                                      onPan: (offset) => _map.move(
+                                        camera.screenOffsetToLatLng(
+                                          camera.nonRotatedSize.center(offset),
+                                        ),
+                                        camera.zoom,
+                                      ),
+                                    );
+                                  },
+                                ),
                               ),
                             ),
                           ],
@@ -452,15 +476,19 @@ class _WorldPlotState extends State<WorldPlot> {
 }
 
 class _MapMenuLabel extends StatelessWidget {
-  const _MapMenuLabel(this.label);
+  const _MapMenuLabel(this.label, {required this.touch});
   final String label;
+  final bool touch;
 
   @override
-  Widget build(BuildContext context) => Padding(
-    padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
-    child: Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [Text(label), const Icon(Icons.arrow_drop_down, size: 18)],
+  Widget build(BuildContext context) => ConstrainedBox(
+    constraints: BoxConstraints(minHeight: touch ? 48 : 0),
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 6),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [Text(label), const Icon(Icons.arrow_drop_down, size: 18)],
+      ),
     ),
   );
 }

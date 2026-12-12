@@ -11,6 +11,37 @@ import { test } from "node:test";
 import { readCablePosition, writeCablePosition } from "../dist/cable-state.js";
 import { readLiveProfile } from "../dist/profile.js";
 
+test("the shared engine persists only the phone's observer update", { timeout: 6000 }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "satellite-field-observer-"));
+  const stationFile = join(folder, "field-station.json");
+  const initial = JSON.parse(await readFile("profiles/station-example.json", "utf8"));
+  initial.preferences = { ...initial.preferences, rigctld: { autoStart: false }, rotctld: { autoStart: false } };
+  await writeFile(stationFile, JSON.stringify(initial));
+  const child = spawn(process.execPath, ["dist/desktop.js", stationFile, "--start-hamlib", "--gateway-engine"],
+    { stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(child, "close");
+  t.after(async () => {
+    if (child.exitCode === null) child.kill();
+    await exited;
+    await rm(folder, { recursive: true, force: true });
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  const next = async () => JSON.parse((await lines.next()).value);
+  assert.equal((await next()).type, "ready");
+  const observer = { latitudeDeg: 40.12, longitudeDeg: -105.65 };
+  child.stdin.write(JSON.stringify({ command: "saveObserver", gatewayOrigin: "phone", observer,
+    settings: { preferences: { rigctld: { autoStart: true } } } }) + "\n");
+  const saved = await next();
+  assert.equal(saved.type, "stationSettings");
+  assert.equal(saved.rotatorChanged, false);
+  assert.equal(saved.location.grid, "DN70EC");
+  assert.deepEqual(JSON.parse(await readFile(stationFile, "utf8")), {
+    ...initial, observer: { ...initial.observer, ...observer },
+  });
+  child.stdin.end();
+  assert.equal((await exited)[0], 0);
+});
+
 test("desktop engine reports and refreshes Keps during a replay", { timeout: 5000 }, async (t) => {
   const bootstrap = `
     import { setTimeout as delay } from "node:timers/promises";

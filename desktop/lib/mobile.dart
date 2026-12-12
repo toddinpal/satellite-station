@@ -7,7 +7,9 @@ import 'package:mobile_scanner/mobile_scanner.dart';
 
 import 'bridge.dart' show StationMessage;
 import 'main.dart' show StationApp, stationAppName;
+import 'hold_to_talk.dart';
 import 'mobile_connection.dart';
+import 'station_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -130,13 +132,8 @@ class _MobileStationState extends State<MobileStation> {
     return MaterialApp(
       title: stationAppName,
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFF82E9D8),
-          brightness: Brightness.dark,
-        ),
-        scaffoldBackgroundColor: const Color(0xFF101820),
-      ),
+      theme: stationTheme(),
+      highContrastTheme: stationTheme(highContrast: true),
       home: Scaffold(
         body: SafeArea(
           child: Center(
@@ -150,6 +147,20 @@ class _MobileStationState extends State<MobileStation> {
                     const Align(
                       alignment: Alignment.centerLeft,
                       child: Icon(Icons.satellite_alt_outlined, size: 38),
+                    ),
+                    const SizedBox(height: 12),
+                    Builder(
+                      builder: (context) => Semantics(
+                        header: true,
+                        child: Text(
+                          stationAppName,
+                          style: Theme.of(context).textTheme.headlineMedium,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Join the station’s Wi-Fi and open Phone pairing on the station computer.',
                     ),
                     const SizedBox(height: 16),
                     if (_savedPairing case final saved?) ...[
@@ -165,21 +176,11 @@ class _MobileStationState extends State<MobileStation> {
                       ),
                       const SizedBox(height: 10),
                     ],
-                    const Text(
-                      stationAppName,
-                      style: TextStyle(
-                        fontSize: 30,
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 12),
-                    const Text(
-                      'Join the same Wi-Fi network as the station laptop, '
-                      'then scan or paste its pairing code.',
-                    ),
-                    const SizedBox(height: 16),
                     Builder(
                       builder: (context) => OutlinedButton.icon(
+                        style: OutlinedButton.styleFrom(
+                          minimumSize: const Size(0, 48),
+                        ),
                         onPressed: () => _scanPairingCode(context),
                         icon: const Icon(Icons.qr_code_scanner),
                         label: const Text('Scan QR code'),
@@ -281,11 +282,14 @@ class _PairingScannerState extends State<_PairingScanner> {
           ),
           Padding(
             padding: const EdgeInsets.all(16),
-            child: Text(
-              _invalidCode
-                  ? 'Use the QR code from your Satellite Station station gateway.'
-                  : 'Point the camera at the station pairing QR code.',
-              textAlign: TextAlign.center,
+            child: Semantics(
+              liveRegion: true,
+              child: Text(
+                _invalidCode
+                    ? 'Use the QR code from your Satellite Station station gateway.'
+                    : 'Point the camera at the station pairing QR code.',
+                textAlign: TextAlign.center,
+              ),
             ),
           ),
         ],
@@ -316,6 +320,9 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
   late final AppLifecycleListener _lifecycle;
   HttpClient? _client;
   bool _playing = false;
+  bool _foreground = true;
+  bool _voiceInUse = false;
+  bool _voiceReady = false;
   String? _error;
   StationMessage? _control;
   bool _requestingControl = false;
@@ -330,6 +337,7 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
         _stop();
         if (_control?['waiting'] == true) _keepScreenOn(false);
         _control = null;
+        _voiceReady = false;
       }
       setState(() {});
     });
@@ -339,9 +347,22 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
         final waiting = event['waiting'] == true;
         if (wasWaiting != waiting) _keepScreenOn(waiting);
         setState(() => _control = event);
+      } else if (mounted && event['type'] == 'sample') {
+        final ready = event['remoteVoiceReady'] == true;
+        if (_voiceReady != ready) setState(() => _voiceReady = ready);
+      } else if (mounted &&
+          (event['type'] == 'done' ||
+              event['type'] == 'phase' && event['phase'] != 'tracking')) {
+        if (_voiceReady) setState(() => _voiceReady = false);
       }
     });
-    _lifecycle = AppLifecycleListener(onPause: _stop);
+    _lifecycle = AppLifecycleListener(
+      onResume: () => _foreground = true,
+      onPause: () {
+        _foreground = false;
+        _stop();
+      },
+    );
   }
 
   void _keepScreenOn(bool enabled) {
@@ -416,7 +437,7 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
 
   Future<void> _listen() async {
     final session = widget.station.session;
-    if (session == null || _client != null) return;
+    if (session == null || _client != null || _voiceInUse) return;
     final pairing = widget.station.pairing;
     final client = pairing.openClient();
     setState(() {
@@ -491,11 +512,13 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
         children: [
           if (widget.station.connectionLost)
             FilledButton(
+              style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
               onPressed: widget.reconnect,
               child: const Text('Reconnect'),
             ),
           if (_control case final status? when status['allowed'] != true)
             FilledButton(
+              style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
               onPressed: widget.station.connected && !_requestingControl
                   ? _takeControl
                   : null,
@@ -504,7 +527,8 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
               ),
             ),
           FilledButton.tonalIcon(
-            onPressed: !widget.station.connected
+            style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
+            onPressed: !widget.station.connected || _voiceInUse
                 ? null
                 : _client == null
                 ? _listen
@@ -514,15 +538,41 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
             ),
             label: Text(
               _playing
-                  ? 'Mute receive audio'
+                  ? 'Mute audio'
                   : _client == null
                   ? 'Listen'
                   : 'Cancel audio',
             ),
           ),
-          TextButton(
+          HoldToTalk(
+            station: widget.station,
+            enabled:
+                widget.station.connected &&
+                _control?['allowed'] == true &&
+                _control?['voiceTransmit'] == true &&
+                _voiceReady,
+            disabledReason: _control?['voiceTransmit'] != true
+                ? 'Enable transmit audio at the station gateway.'
+                : _control?['allowed'] != true
+                ? 'Take station control to transmit.'
+                : 'Start a voice pass with Split CAT to transmit.',
+            pauseListening: () {
+              final resume = _client != null;
+              _stop();
+              setState(() => _voiceInUse = true);
+              return resume;
+            },
+            resumeListening: (resume) {
+              if (!mounted) return;
+              setState(() => _voiceInUse = false);
+              if (resume && _foreground) unawaited(_listen());
+            },
+          ),
+          IconButton(
+            tooltip: 'Disconnect from station',
+            constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
             onPressed: widget.disconnect,
-            child: const Text('Disconnect'),
+            icon: const Icon(Icons.link_off),
           ),
         ],
       ),

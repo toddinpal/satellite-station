@@ -24,6 +24,10 @@ test("mobile commands cannot key the radio or select other devices", () => {
     command: "live", rig: "127.0.0.1:4532", rotator: "127.0.0.1:4533", noradId: 25544, vfo: "VFOA",
   });
   assert.deepEqual(stationCommand({ command: "live", rig: "192.0.2.1:4532" }), { command: "live" });
+  assert.throws(() => stationCommand({ command: "saveObserver", latitudeDeg: 39.8 }), /observer coordinates/);
+  assert.deepEqual(stationCommand({ command: "saveObserver", latitudeDeg: 39.8, longitudeDeg: -105.2,
+    preferences: { radioAddress: "192.0.2.1:4532" }, catPtt: true, observer: { heightM: 7000 } }),
+  { command: "saveObserver", observer: { latitudeDeg: 39.8, longitudeDeg: -105.2 } });
 });
 
 test("the TLS gateway pairs one phone, checks PTT, and stops the worker on disconnect", { timeout: 7000 }, async (t) => {
@@ -163,9 +167,12 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
   let phoneEvents = stream(phone);
   const requestControl = (action, passId) => call("phone", "/station/control", { action, passId }, phone.headers["x-station-session"]);
   const phoneCommand = (command) => call("phone", "/station/command", command, phone.headers["x-station-session"]);
+  const observer = { latitudeDeg: 39.8, longitudeDeg: -105.2, heightM: 1600 };
+  const saveObserver = () => phoneCommand({ command: "saveObserver", ...observer });
   await phoneEvents(isControl(false));
   assert.equal((await phoneEvents((event) => event.type === "ready")).settings, undefined);
   assert.equal(await status(phoneCommand({ command: "live" })), 409);
+  assert.equal(await status(saveObserver()), 409);
 
   assert.equal(await status(dc({ command: "live", noradId: 25544 })), 204);
   const first = (await phoneEvents(passState)).pass;
@@ -177,6 +184,22 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
   emit({ type: "commandComplete", brokerRequest: first.id });
   await phoneEvents(isControl(true));
   assert.equal(await status(dc({ command: "live" })), 409);
+  assert.equal(await status(saveObserver()), 204);
+  const saved = commands.find((command) => command.command === "saveObserver");
+  assert.deepEqual(saved.observer, observer);
+  assert.equal(saved.gatewayOrigin, "phone");
+  assert.equal(await status(saveObserver()), 409);
+  const location = { ...observer, grid: "DM79JT" };
+  emit({ type: "stationSettings", location, settings: { observer, preferences: { radioAddress: "127.0.0.1:4536" } } });
+  emit({ type: "commandComplete", brokerRequest: saved.brokerRequest });
+  assert.deepEqual(await phoneEvents((event) => event.type === "stationObserver"),
+    { type: "stationObserver", location, observer });
+  assert.deepEqual((await desktopEvents((event) => event.type === "stationSettings")).location, location);
+  assert.equal(await status(phoneCommand({ command: "live" })), 204);
+  const phonePass = (await phoneEvents(passState)).pass;
+  assert.equal(await status(saveObserver()), 409);
+  emit({ type: "done", stopped: true });
+  emit({ type: "commandComplete", brokerRequest: phonePass.id });
   phone.destroy();
   await desktopEvents((event) => isControl(true)(event) && event.busy === false);
 
@@ -215,4 +238,119 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
   assert.equal(await status(requestControl("take")), 409);
   phone.destroy();
   desktop.destroy();
+});
+
+test("remote voice requires station control and releases simulated PTT on release, timeout, and disconnect", { timeout: 10000 }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "satellite-voice-"));
+  const keyFile = join(folder, "key.pem");
+  const certFile = join(folder, "certificate.pem");
+  execFileSync("openssl", ["req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+    "-keyout", keyFile, "-out", certFile], { stdio: "ignore" });
+  const worker = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+  });
+  const emit = (event) => worker.stdout.write(JSON.stringify(event) + "\n");
+  const actions = [];
+  let keyed = false;
+  createInterface({ input: worker.stdin }).on("line", (line) => {
+    const command = JSON.parse(line);
+    if (command.command === "live") {
+      assert.equal(command.remoteVoice, true);
+      emit({ type: "phase", phase: "tracking" });
+      emit({ type: "sample", remoteVoiceReady: true });
+    } else if (command.command === "remotePtt") {
+      actions.push(command.action);
+      if (command.action === "keep") return;
+      keyed = command.action === "start";
+      emit({ type: "remotePttResult", action: command.action, lease: command.lease });
+    }
+  });
+  let interruptPreparation = false;
+  const audio = new EventEmitter();
+  const microphoneFrame = Buffer.alloc(4800, 42);
+  const server = startGateway({
+    bind: "127.0.0.1", port: 0, token: "phone-key", desktopToken: "desktop-key", keyFile, certFile,
+    transmitAudio: { executable: "mock-audio", deviceId: "radio-usb" },
+  }, worker, async () => { throw new Error("PTT type is RIG"); }, async (_, signal) => {
+    if (interruptPreparation) {
+      const aborted = once(signal, "abort");
+      audio.emit("opening");
+      await aborted;
+      audio.emit("aborted");
+      signal.throwIfAborted();
+    }
+    return {
+      write(frame) {
+        assert.equal(keyed, true);
+        assert.deepEqual(frame, microphoneFrame);
+        return true;
+      },
+      close() {},
+    };
+  }, async () => {});
+  t.after(async () => {
+    server.close();
+    server.closeAllConnections();
+    worker.stdin.end();
+    worker.stdout.end();
+    await rm(folder, { recursive: true, force: true });
+  });
+  await once(server, "listening");
+  emit({ type: "ready", settings: { preferences: { radioAddress: "127.0.0.1:4536" } } });
+  const address = { host: "127.0.0.1", port: server.address().port, ca: await readFile(certFile), agent: false };
+  let session;
+  function call(method, path, body, voiceId) {
+    let req;
+    const response = new Promise((resolve, reject) => {
+      const headers = { Authorization: "Bearer phone-key" };
+      if (session) headers["X-Station-Session"] = session;
+      if (voiceId) headers["X-Station-Voice-Id"] = voiceId;
+      if (Buffer.isBuffer(body)) {
+        headers["Content-Type"] = "application/octet-stream";
+        headers["Content-Length"] = body.length;
+      } else if (body) {
+        headers["Content-Type"] = "application/json";
+      }
+      req = request({ ...address, method, path, headers }, resolve);
+      req.on("error", reject);
+      req.end(body);
+    });
+    return { req, response };
+  }
+  async function check(callResult, expected) {
+    const res = await callResult.response;
+    const chunks = [];
+    for await (const chunk of res) chunks.push(chunk);
+    assert.equal(res.statusCode, expected, Buffer.concat(chunks).toString());
+  }
+  const frame = (id) => call("POST", "/station/voice", microphoneFrame, id);
+  const events = await call("GET", "/station/events").response;
+  session = events.headers["x-station-session"];
+  const lines = createInterface({ input: events })[Symbol.asyncIterator]();
+  await check(frame(1), 409);
+  await check(call("POST", "/station/control", JSON.stringify({ action: "take" })), 204);
+  await check(call("POST", "/station/command", JSON.stringify({ command: "live", rig: true })), 204);
+  while (JSON.parse((await lines.next()).value).type !== "sample") { /* Wait for readiness. */ }
+  await check(frame(1), 204);
+  assert.equal(keyed, true);
+  await check(call("DELETE", "/station/voice", undefined, 1), 204);
+  assert.equal(keyed, false);
+  await check(frame(1), 409);
+
+  await check(frame(2), 204);
+  await new Promise((resolve) => setTimeout(resolve, 1050));
+  assert.equal(keyed, false);
+
+  interruptPreparation = true;
+  const opening = once(audio, "opening");
+  const aborted = once(audio, "aborted");
+  const pending = frame(3);
+  const disconnected = assert.rejects(pending.response);
+  await opening;
+  pending.req.destroy();
+  await disconnected;
+  await aborted;
+  assert.deepEqual(actions, ["start", "keep", "stop", "start", "keep", "stop"]);
+  events.destroy();
 });

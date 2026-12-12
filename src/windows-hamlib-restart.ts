@@ -23,18 +23,59 @@ function Get-ListenerId {
   if ($owners.Count -eq 1) { return [int]$owners[0] }
 }
 
-$listenerId = Get-ListenerId
-if (!$listenerId) { 'missing'; exit 0 }
-$info = Get-CimInstance Win32_Process -Filter "ProcessId=$listenerId"
-$exe = $info.ExecutablePath
-if (!$exe -or $info.Name -ine $name -or (Split-Path $exe -Leaf) -ine $name) {
-  throw "The listener on port $port could not be verified as $name."
+function Get-DaemonArguments($process) {
+  $path = $process.ExecutablePath
+  if (!$path -or !$process.CommandLine -or $process.Name -ine $name -or (Split-Path $path -Leaf) -ine $name) { return }
+  $exePattern = [regex]::Escape($path) + '|' + [regex]::Escape($name)
+  $command = [regex]::Match($process.CommandLine, '^\s*(?:"(?:' + $exePattern + ')"|(?:' +
+    $exePattern + '))(?:\s+|$)(.*)$', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
+  if ($command.Success) { return $command.Groups[1].Value }
 }
-$exePattern = [regex]::Escape($exe) + '|' + [regex]::Escape($name)
-$command = [regex]::Match($info.CommandLine, '^\s*(?:"(?:' + $exePattern + ')"|(?:' +
-  $exePattern + '))(?:\s+|$)(.*)$', [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-if (!$command.Success) { throw "Could not recover the running $name command line." }
-$arguments = $command.Groups[1].Value
+
+function Get-RotatorOption($arguments, $flag) {
+  $options = [regex]::Matches($arguments, '(?:^|\s)(?:' + $flag + ')("[^"]+"|[^\s"]+)(?=\s|$)')
+  if ($options.Count -eq 1) { return $options[0].Groups[1].Value.Trim('"') }
+}
+
+function Get-StalledRotator {
+  $serial = $env:BIRDDIAL_RESTART_ROTATOR_SERIAL -replace '^\\\\\.\\', ''
+  $program = $env:BIRDDIAL_RESTART_ROTATOR_EXECUTABLE
+  if ($name -ine 'rotctld.exe' -or $serial -notmatch '^COM[1-9]\d*$' -or !$program) { return }
+  if ($program -match '[/\\]') {
+    if (![IO.Path]::IsPathRooted($program)) { $program = Join-Path $directory $program }
+    $path = [IO.Path]::GetFullPath($program)
+  } else {
+    $path = (Get-Command -Name $program -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Path
+  }
+  if (!$path) { return }
+  $bindAddresses = if ($address -eq 'localhost') { 'localhost'; '127.0.0.1'; '::1' } else { $address }
+  $matches = @(Get-CimInstance Win32_Process -Filter "Name='rotctld.exe'" | Where-Object {
+    if ($_.ExecutablePath -ine $path) { return $false }
+    $argsText = Get-DaemonArguments $_
+    if (!$argsText) { return $false }
+    $oldSerial = (Get-RotatorOption $argsText '-r\s+|--rot-file(?:=|\s+)') -replace '^\\\\\.\\', ''
+    $oldPort = Get-RotatorOption $argsText '-t\s+|--port(?:=|\s+)'
+    $oldBind = Get-RotatorOption $argsText '-T\s+|--listen-addr(?:=|\s+)'
+    return $oldSerial -ieq $serial -and $oldPort -eq [string]$port -and $oldBind -in $bindAddresses
+  })
+  if ($matches.Count -gt 1) { throw "Multiple matching $name processes could hold $serial." }
+  if ($matches.Count -eq 1) { return $matches[0] }
+}
+
+$listenerId = Get-ListenerId
+$stalled = !$listenerId
+if ($stalled) {
+  $info = Get-StalledRotator
+  if (!$info) { 'missing'; exit 0 }
+} else {
+  $info = Get-CimInstance Win32_Process -Filter "ProcessId=$listenerId"
+}
+$processId = [int]$info.ProcessId
+$exe = $info.ExecutablePath
+$arguments = Get-DaemonArguments $info
+if ($null -eq $arguments) {
+  throw "The listener on port $port could not be verified as $name with a usable command line."
+}
 if ($env:BIRDDIAL_RESTART_RX_ONLY -eq '1' -and $name -ieq 'rigctld.exe') {
   $modes = [regex]::Matches($arguments, '(?:^|\s)(?:-P\s*|--ptt-type(?:=|\s+))("[^"]+"|\S+)')
   if ($modes.Count -ne 1 -or $modes[0].Groups[1].Value.Trim('"') -ine 'NONE' -or
@@ -51,13 +92,20 @@ if ($name -ieq 'rigctld.exe' -and $port -eq 4536) {
     $parent.CommandLine -match ('(?:^|\s)-File\s+"' + [regex]::Escape($watcher) + '"(?=\s|$)')
 }
 
-$old = Get-Process -Id $listenerId
+$old = Get-Process -Id $processId
 try {
   $null = $old.Handle
-  $verified = Get-CimInstance Win32_Process -Filter "ProcessId=$listenerId"
-  if ((Get-ListenerId) -ne $listenerId -or $verified.CreationDate -ne $info.CreationDate -or
+  $verified = Get-CimInstance Win32_Process -Filter "ProcessId=$processId"
+  $currentListener = Get-ListenerId
+  $ownerChanged = if ($stalled) { $currentListener -and $currentListener -ne $processId } else { $currentListener -ne $processId }
+  if ($ownerChanged -or $verified.CreationDate -ne $info.CreationDate -or
       $verified.ExecutablePath -ine $exe -or $old.HasExited) {
     throw 'The Hamlib listener changed while checking it. Try Restart again.'
+  }
+  if ($stalled) {
+    $otherListeners = @(Get-NetTCPConnection -OwningProcess $processId -State Listen -ErrorAction SilentlyContinue |
+      Where-Object { $_.LocalPort -ne $port -or $_.LocalAddress -notin $addresses })
+    if ($otherListeners.Count) { throw "$name is listening on another address. Its process was left running." }
   }
   $old.Kill()
   if (!$old.WaitForExit(4000)) { throw "$name did not exit." }
@@ -84,7 +132,7 @@ try {
   $deadline = [DateTime]::UtcNow.AddSeconds(14)
   do {
     $currentId = Get-ListenerId
-    if ($currentId -and $currentId -ne $listenerId) {
+    if ($currentId -and $currentId -ne $processId) {
       $current = Get-CimInstance Win32_Process -Filter "ProcessId=$currentId"
       if ($current.ExecutablePath -ieq $exe -and $current.Name -ieq $name) {
         $ready = $true
@@ -108,6 +156,7 @@ try {
 
 export async function restartWindowsHamlib(
   daemon: "rigctld" | "rotctld", address: HamlibEndpoint, directory: string, receiveOnly: boolean,
+  rotator?: { executable: string; serial: string },
 ): Promise<"missing" | "restarted"> {
   const command = Buffer.from(restart, "utf16le").toString("base64");
   try {
@@ -119,6 +168,8 @@ export async function restartWindowsHamlib(
           BIRDDIAL_RESTART_ADDRESS: address.host,
           BIRDDIAL_RESTART_DIRECTORY: directory,
           BIRDDIAL_RESTART_RX_ONLY: receiveOnly ? "1" : "0",
+          BIRDDIAL_RESTART_ROTATOR_EXECUTABLE: rotator?.executable ?? "",
+          BIRDDIAL_RESTART_ROTATOR_SERIAL: rotator?.serial ?? "",
         },
       });
     const status = stdout.trim();

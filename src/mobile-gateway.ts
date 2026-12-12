@@ -7,15 +7,20 @@ import { isIP } from "node:net";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { requirePttDisabled, type HamlibEndpoint } from "./hamlib.js";
+import { requirePttDisabled, requirePttMode, type HamlibEndpoint } from "./hamlib.js";
 import { endpoint, isLoopback } from "./station-settings.js";
 import { StationHandoff } from "./station-handoff.js";
+import { openVoiceAudio, readVoiceFrame, type AudioDevice, type VoiceAudioOutput } from "./voice-audio.js";
 
 type Message = Record<string, unknown>;
 type Worker = ChildProcessByStdio<Writable, Readable, Readable>;
-type Session = { id: string; events: ServerResponse; seenAt: number; revision: number; rotatorRequest?: unknown; audio?: ServerResponse };
-type Audio = { executable: string; deviceId: string };
-type GatewayConfig = { bind: string; port: number; token: string; desktopToken?: string; keyFile: string; certFile: string; audio?: Audio };
+type Session = { id: string; events: ServerResponse; seenAt: number; revision: number; rotatorRequest?: unknown; audio?: ServerResponse; lastVoiceId?: number };
+type GatewayConfig = { bind: string; port: number; token: string; desktopToken?: string; keyFile: string; certFile: string;
+  audio?: AudioDevice; transmitAudio?: AudioDevice };
+type VoiceTransmission = {
+  session: Session; id: number; lease: number; abort: AbortController; keyRequested: boolean; keyed: boolean;
+  output?: VoiceAudioOutput; idle?: ReturnType<typeof setTimeout>; limit?: ReturnType<typeof setTimeout>; stopped?: Promise<void>;
+};
 
 const radio = { host: "127.0.0.1", port: 4532 };
 const rotator = "127.0.0.1:4533";
@@ -31,6 +36,7 @@ const commandKeys: Record<string, readonly string[]> = {
   replay: [],
   stopPreview: [],
   calibrateCableWrap: [],
+  saveObserver: ["latitudeDeg", "longitudeDeg", "heightM", "grid"],
   startHamlib: ["daemon"],
   restartHamlib: ["daemon"],
 };
@@ -43,6 +49,14 @@ export function stationCommand(message: Message, radioAddress = "127.0.0.1:4532"
   const result: Message = { command };
   for (const key of commandKeys[command]) {
     if (Object.hasOwn(message, key)) result[key] = message[key];
+  }
+  if (command === "saveObserver") {
+    const { command: _, ...observer } = result;
+    if (typeof observer.grid !== "string" &&
+        (typeof observer.latitudeDeg !== "number" || typeof observer.longitudeDeg !== "number")) {
+      throw new Error("Enter observer coordinates or a Maidenhead grid.");
+    }
+    return { command, observer };
   }
   if (command === "live") {
     if (message.rig === true) result.rig = radioAddress;
@@ -57,7 +71,7 @@ export function stationCommand(message: Message, radioAddress = "127.0.0.1:4532"
 }
 
 const stationOperations = new Set(["live", "replay", "rotatorHome", "restoreCablePosition", "calibrateCableWrap",
-  "saveStationSettings", "saveDisplayPreferences", "saveRotatorPreference", "testHamlib", "startHamlib", "restartHamlib", "singleCatTx"]);
+  "saveStationSettings", "saveObserver", "saveDisplayPreferences", "saveRotatorPreference", "testHamlib", "startHamlib", "restartHamlib", "singleCatTx"]);
 
 function json(res: ServerResponse, status: number, message?: Message) {
   if (res.destroyed || res.writableEnded) return;
@@ -84,7 +98,7 @@ async function readMessage(req: IncomingMessage): Promise<Message> {
   return message as Message;
 }
 
-function startAudio(res: ServerResponse, config: Audio) {
+function startAudio(res: ServerResponse, config: AudioDevice) {
   const capture = spawn(config.executable, ["--device", config.deviceId], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
   let diagnostics = "";
   capture.stderr.setEncoding("utf8").on("data", (chunk: string) => {
@@ -121,7 +135,12 @@ function startAudio(res: ServerResponse, config: Audio) {
   });
 }
 
-export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: (address: HamlibEndpoint) => Promise<void> = requirePttDisabled) {
+export function startGateway(
+  config: GatewayConfig, worker: Worker,
+  checkRadio: (address: HamlibEndpoint) => Promise<void> = requirePttDisabled,
+  voiceAudio = openVoiceAudio,
+  checkVoiceRadio = (address: HamlibEndpoint) => requirePttMode(address, "Rig"),
+) {
   let session: Session | undefined;
   let desktop: Session | undefined;
   let ready: Message | undefined;
@@ -131,6 +150,10 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
   let cableWrap: unknown;
   let workerFailure: Message | undefined;
   let running = false;
+  let voiceReady = false;
+  let voiceSerial = 0;
+  let voice: VoiceTransmission | undefined;
+  const pttRequests = new Map<string, (error?: string) => void>();
   const handoff = config.desktopToken ? new StationHandoff() : undefined;
   const digest = (value: string) => createHash("sha256").update(value).digest();
   const desktopSecret = config.desktopToken && digest(`Bearer ${config.desktopToken}`);
@@ -148,7 +171,8 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
   const publish = (message: Message) => send(session, message);
   const state = (target: Session | undefined, side: "desktop" | "phone") => {
     if (!target || !handoff) return;
-    send(target, handoff.status(side, desktop !== undefined));
+    send(target, { ...handoff.status(side, desktop !== undefined),
+      voiceTransmit: side === "phone" && config.transmitAudio !== undefined });
   };
   const snapshot = (target: Session | undefined, side: "desktop" | "phone") => {
     if (ready) {
@@ -158,7 +182,8 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
         orbitSources: preferences.orbitSources,
         customOrbitSources: Array.isArray(custom) ? custom.map(({ id, name }) => ({ id, name })) : [],
       } : undefined;
-      send(target, { ...ready, cableWrap, settings: side === "desktop" ? ready.settings : undefined, orbitPreferences });
+      const observer = side === "phone" && handoff ? (ready.settings as Message | undefined)?.observer : undefined;
+      send(target, { ...ready, cableWrap, settings: side === "desktop" ? ready.settings : undefined, orbitPreferences, observer });
     }
     if (amsat) send(target, amsat);
     if (amsatComments) send(target, amsatComments);
@@ -190,9 +215,89 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
     if (!address || !isLoopback(address.host)) throw new Error(`The phone requires a loopback ${label.toLowerCase()} daemon.`);
     return address;
   };
+  function ptt(lease: number, action: "start" | "stop"): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const key = lease + ":" + action;
+      const done = (error?: string) => {
+        clearTimeout(timeout);
+        pttRequests.delete(key);
+        if (error) reject(new Error(error));
+        else resolve();
+      };
+      const timeout = setTimeout(() => done("The tracking engine did not confirm PTT " + action + "."), 9000);
+      pttRequests.set(key, done);
+      sendWorker({ command: "remotePtt", lease, action });
+    });
+  }
+  function stopVoice(transmission = voice): Promise<void> {
+    if (!transmission) return Promise.resolve();
+    if (transmission.stopped) return transmission.stopped;
+    transmission.abort.abort();
+    clearTimeout(transmission.idle);
+    clearTimeout(transmission.limit);
+    return transmission.stopped = (async () => {
+      try {
+        try {
+          transmission.output?.close();
+        } finally {
+          if (transmission.keyRequested) await ptt(transmission.lease, "stop");
+        }
+      } catch (error) {
+        handoff?.cleanupFailed("Check the radio's PTT state. " + (error as Error).message);
+        reportControl(handoff?.owner);
+        throw error;
+      } finally {
+        if (voice === transmission) voice = undefined;
+      }
+    })();
+  }
+  function expireVoice(transmission: VoiceTransmission) {
+    void stopVoice(transmission).catch(() => {});
+  }
+  async function sendVoiceFrame(current: Session, id: number, frame: Buffer) {
+    const output = config.transmitAudio;
+    if (!output || !voiceReady || session !== current || handoff?.owner !== "phone" || handoff.fault) {
+      throw new Error("Voice audio requires station control and a tracked Split CAT voice pass.");
+    }
+    let transmission = voice;
+    if (!transmission) {
+      if (id <= (current.lastVoiceId ?? 0)) throw new Error("Press and hold PTT again.");
+      current.lastVoiceId = id;
+      const abort = new AbortController();
+      const fresh: VoiceTransmission = {
+        session: current, id, lease: ++voiceSerial, abort, keyRequested: false, keyed: false,
+      };
+      transmission = voice = fresh;
+      current.audio?.destroy();
+      fresh.limit = setTimeout(() => expireVoice(fresh), 120_000);
+      try {
+        fresh.output = await voiceAudio(output, abort.signal, () => expireVoice(fresh));
+        if (abort.signal.aborted) fresh.output.close();
+        abort.signal.throwIfAborted();
+        if (session !== current || handoff.owner !== "phone" || !voiceReady) throw new Error("The station or pass changed.");
+        fresh.keyRequested = true;
+        await ptt(fresh.lease, "start");
+        abort.signal.throwIfAborted();
+        fresh.keyed = true;
+      } catch (error) {
+        await stopVoice(fresh);
+        throw error;
+      }
+    }
+    if (transmission.session !== current || transmission.id !== id || !transmission.keyed ||
+        transmission.abort.signal.aborted) throw new Error("The previous PTT press is ending.");
+    if (!transmission.output?.write(frame)) {
+      await stopVoice(transmission);
+      throw new Error("The station audio output could not keep up.");
+    }
+    clearTimeout(transmission.idle);
+    transmission.idle = setTimeout(() => expireVoice(transmission), 900);
+    sendWorker({ command: "remotePtt", lease: transmission.lease, action: "keep" });
+  }
   function endSession(current: Session) {
     if (session !== current) return;
     session = undefined;
+    if (voice?.session === current) expireVoice(voice);
     current.audio?.destroy();
     current.events.destroy();
     const previous = handoff?.owner;
@@ -223,6 +328,8 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
         if (ready) ready = { ...ready, location: event.location, settings: event.settings };
         cableWrap = event.cableWrap;
         send(desktop, event);
+        if (handoff) publish({ type: "stationObserver", location: event.location,
+          observer: (event.settings as Message | undefined)?.observer });
         return;
       case "hamlibStartup":
         send(desktop, event);
@@ -245,12 +352,24 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
         }
         return;
       case "phase":
+        if (event.phase !== "tracking") {
+          voiceReady = false;
+          if (voice) expireVoice(voice);
+        }
         if (handoff) {
           const pass = event.pass as Message | undefined;
           handoff.updatePass(event.name, pass ? pass.losAt : event.endsAt);
           reportControl(handoff.owner);
         }
         break;
+      case "sample":
+        voiceReady = event.remoteVoiceReady === true;
+        break;
+      case "remotePttResult": {
+        const done = pttRequests.get(String(event.lease) + ":" + String(event.action));
+        done?.(typeof event.error === "string" ? event.error : undefined);
+        return;
+      }
       case "amsatStatus":
         amsat = event;
         break;
@@ -271,6 +390,8 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
         return;
       case "done":
         running = false;
+        voiceReady = false;
+        if (voice) expireVoice(voice);
         break;
       case "error":
         if (event.operation === "startup") workerFailure = event;
@@ -424,12 +545,38 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
     }
     if (req.method === "GET" && route === "/station/audio") {
       if (!config.audio) json(res, 503, { message: "Select the Digirig capture device on the station laptop." });
+      else if (voice) json(res, 409, { message: "Receive audio resumes after PTT is released." });
       else if (current.audio) json(res, 409, { message: "Receive audio is already open." });
       else {
         current.audio = res;
         res.on("close", () => { if (current.audio === res) current.audio = undefined; });
         startAudio(res, config.audio);
       }
+      return;
+    }
+    if (route === "/station/voice" && (req.method === "POST" || req.method === "DELETE")) {
+      void (async () => {
+        try {
+          const id = Number(req.headers["x-station-voice-id"]);
+          if (!Number.isSafeInteger(id) || id < 1) throw new Error("Invalid PTT press.");
+          if (req.method === "DELETE") {
+            current.lastVoiceId = Math.max(current.lastVoiceId ?? 0, id);
+            if (voice?.session === current && voice.id === id) await stopVoice(voice);
+          } else {
+            res.once("close", () => {
+              if (res.writableEnded) return;
+              current.lastVoiceId = Math.max(current.lastVoiceId ?? 0, id);
+              if (voice?.session === current && voice.id === id) expireVoice(voice);
+            });
+            const frame = await readVoiceFrame(req);
+            if (res.destroyed) return;
+            await sendVoiceFrame(current, id, frame);
+          }
+          json(res, 204);
+        } catch (error) {
+          json(res, 409, { message: (error as Error).message });
+        }
+      })();
       return;
     }
     if (req.method === "POST" && route === "/station/command") {
@@ -468,15 +615,31 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
           }
           if (!ready) throw new Error("The station engine is unavailable.");
           const command = stationCommand(message, radioAddress, rotatorAddress);
+          if (command.command === "saveObserver" && (!handoff || handoff.fault || handoff.status("phone", desktop !== undefined).busy)) {
+            json(res, 409, { message: "Observer settings require control of an idle shared station." });
+            return;
+          }
           if ((command.command === "startHamlib" || command.command === "restartHamlib") && !handoff) {
             throw new Error("Hamlib process controls from Android require the shared Windows gateway.");
           }
           if (command.rotator) localDevice(rotatorAddress, "Rotator");
           const revision = current.revision;
-          if (command.command === "stop") current.revision += 1;
-          if (command.rig) {
-            await checkRadio(localDevice(radioAddress, "Radio"));
+          if (command.command === "stop") {
+            current.revision += 1;
+            if (voice?.session === current) await stopVoice(voice);
           }
+          if (command.rig) {
+            const local = localDevice(radioAddress, "Radio");
+            if (config.transmitAudio && handoff) {
+              try {
+                await checkVoiceRadio(local);
+                command.remoteVoice = true;
+              } catch {
+                await checkRadio(local);
+              }
+            } else await checkRadio(local);
+          }
+          if (config.transmitAudio && handoff) command.voiceConfigured = true;
           if (current !== session ||
               (handoff && handoff.owner !== "phone") ||
               ((command.command === "live" || command.command === "replay") && revision !== current.revision)) {
@@ -489,6 +652,7 @@ export function startGateway(config: GatewayConfig, worker: Worker, checkRadio: 
               return;
             }
             running = true;
+            voiceReady = false;
           }
           forward(command, "phone");
           json(res, 204);
@@ -558,6 +722,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       !/^[\w-]{43}$/.test(config.token) || (config.desktopToken !== undefined &&
       (!/^[\w-]{43}$/.test(config.desktopToken) || config.desktopToken === config.token))) {
     throw new Error("The gateway requires a private IPv4 address, valid port, and generated pairing key.");
+  }
+  if (config.transmitAudio !== undefined && (!config.desktopToken ||
+      typeof config.transmitAudio?.deviceId !== "string" || !config.transmitAudio.deviceId ||
+      typeof config.transmitAudio.executable !== "string" || !config.transmitAudio.executable)) {
+    throw new Error("Voice transmit needs a shared gateway and an explicit Windows radio playback endpoint.");
   }
   if (process.argv[3] === "--stop") {
     stopGateway(config);

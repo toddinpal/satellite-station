@@ -1,6 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
-import { open, readdir } from "node:fs/promises";
+import { open, readFile, readdir } from "node:fs/promises";
 import { createConnection } from "node:net";
 import { dirname, join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -92,6 +92,24 @@ export async function startHamlibDaemon(
   }
 
   const logPath = join(directory, `${kind}-startup.log`);
+  try {
+    return await launchHamlib(kind, executable, args, address, directory, logPath, signal);
+  } catch (error) {
+    if (process.platform !== "win32" || kind !== "rotctld" || !(error instanceof HamlibStartupError)) throw error;
+    const log = await readFile(logPath, "utf8").catch(() => "");
+    if (!/\b(?:error|code)\b[^\r\n\d]*121\b|\bsemaphore timeout\b/i.test(log)) throw error;
+    // A paired Bluetooth serial port can time out before Windows reconnects it after sign-in.
+    await delay(3500, undefined, { signal });
+    if (await probeHamlibPort(address)) return "existing";
+    return launchHamlib(kind, executable, args, address, directory, logPath, signal);
+  }
+}
+
+async function launchHamlib(
+  kind: Daemon, executable: string, args: string[], address: HamlibEndpoint,
+  directory: string, logPath: string, signal: AbortSignal,
+): Promise<"started"> {
+  signal.throwIfAborted();
   const log = await open(logPath, "w", 0o600);
   let started = false;
   const child = spawn(executable, args, {
@@ -130,7 +148,12 @@ export async function restartHamlibDaemon(
   if (!isLoopback(address.host)) throw new Error("Restart requires a local Hamlib daemon.");
   if (process.platform !== "win32") throw new Error("Restarting a running Hamlib daemon is available on Windows.");
   signal.throwIfAborted();
-  const result = await restartWindowsHamlib(kind, address, dirname(resolve(stationFile)), receiveOnly);
+  const directory = dirname(resolve(stationFile));
+  const rotator = kind === "rotctld" ? {
+    executable: settings.executable || daemonExecutable(kind, directory),
+    serial: settings.serial,
+  } : undefined;
+  const result = await restartWindowsHamlib(kind, address, directory, receiveOnly, rotator);
   if (result === "restarted") return result;
   return startHamlibDaemon(kind, settings, address, stationFile, signal);
 }

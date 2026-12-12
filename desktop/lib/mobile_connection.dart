@@ -117,6 +117,7 @@ class MobileStationConnection implements StationConnection {
   bool _started = false;
   bool _closed = false;
   bool _reportedLoss = false;
+  int _voiceSequence = 0;
   String? _session;
   Timer? _heartbeat;
 
@@ -125,6 +126,32 @@ class MobileStationConnection implements StationConnection {
   bool get connected => _session != null;
   bool get connectionLost => _reportedLoss;
   String? get session => _session;
+  int nextVoicePress() => ++_voiceSequence;
+
+  Future<void> voiceFrame(HttpClient client, int id, List<int>? pcm) async {
+    final session = _session;
+    if (session == null || _closed)
+      throw const HttpException('Reconnect to the station first.');
+    final request = await pairing.request(
+      client,
+      pcm == null ? 'DELETE' : 'POST',
+      '/station/voice',
+      session: session,
+    );
+    request.headers.set('X-Station-Voice-Id', id);
+    if (pcm != null) {
+      request.headers.contentType = ContentType.binary;
+      request.contentLength = pcm.length;
+      request.add(pcm);
+    }
+    final response = await request.close().timeout(
+      pcm == null ? const Duration(seconds: 8) : const Duration(seconds: 12),
+    );
+    if (response.statusCode != HttpStatus.noContent) {
+      throw HttpException(await stationResponseError(response));
+    }
+    await response.drain<void>();
+  }
 
   @override
   Future<void> start() async {

@@ -94,6 +94,73 @@ test("selecting a listed satellite reuses the current catalog download", async (
   assert.equal(downloads, 1);
 });
 
+test("switching between catalog views shares a cold download and uses cached Keps afterwards", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "satellite-catalog-views-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let downloads = 0;
+  let startDownload;
+  const downloadStarted = new Promise((resolve) => { startDownload = resolve; });
+  let finishDownload;
+  const response = new Promise((resolve) => { finishDownload = resolve; });
+  const source = () => new OrbitSource(pathToFileURL(directory + sep), undefined, "celestrak", async () => {
+    downloads += 1;
+    startDownload();
+    return response;
+  });
+  const upcoming = new AbortController();
+  const cancelled = assert.rejects(source().catalog(upcoming.signal, true), { name: "AbortError" });
+  await downloadStarted;
+  upcoming.abort();
+  const visible = source().catalog(new AbortController().signal, true);
+  finishDownload(Response.json([omm]));
+  assert.deepEqual(await visible, [omm]);
+  await cancelled;
+  const timing = await source().catalogTiming();
+  assert.ok(timing.downloadedAtMs > 0);
+  assert.deepEqual(await source().catalog(new AbortController().signal, true), [omm]);
+  assert.deepEqual(await source().catalogTiming(), timing);
+  assert.equal(downloads, 1);
+});
+
+test("catalog views use available Keps without retrying an enabled feed with no cache", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "satellite-missing-feed-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const cache = pathToFileURL(directory + sep);
+  const current = { ...omm, EPOCH: new Date().toISOString() };
+  const working = new OrbitSource(cache, undefined, "celestrak", async () => Response.json([current]));
+  let attempts = 0;
+  const empty = new OrbitSource(cache, undefined,
+    { id: "empty", name: "Unavailable feed", url: "https://example.test/omm" }, async () => {
+      attempts += 1;
+      return new Response(null, { status: 503 });
+    });
+  const merged = () => new MergedOrbitSource([working, empty], () => {});
+  const { signal } = new AbortController();
+  await working.catalog(signal);
+  assert.deepEqual(await merged().catalog(signal, true), [current]);
+  assert.deepEqual(await merged().catalog(signal, true), [current]);
+  assert.equal(attempts, 0);
+  await assert.rejects(merged().refreshCatalog(signal, true), /Unavailable feed.*503/);
+  assert.deepEqual(await merged().catalog(signal, true), [current]);
+  assert.equal(attempts, 1);
+});
+
+test("an unavailable catalog without cached Keps backs off between tab changes", async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), "satellite-catalog-backoff-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  let attempts = 0;
+  const source = () => new OrbitSource(pathToFileURL(directory + sep), undefined, "celestrak", async () => {
+    attempts += 1;
+    return new Response(null, { status: 503 });
+  });
+  const { signal } = new AbortController();
+  await assert.rejects(source().catalog(signal, true), /503/);
+  await assert.rejects(source().catalog(signal, true), /503/);
+  assert.equal(attempts, 1);
+  await assert.rejects(source().refreshCatalog(signal, true), /503/);
+  assert.equal(attempts, 2);
+});
+
 test("mixed catalogs choose the newest usable Keps per satellite for lists and live lookup", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "birddial-orbit-sources-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
