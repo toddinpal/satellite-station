@@ -126,3 +126,7 @@ npm test
 The tests cover Doppler signs, horizon crossings, current visibility, catalog reuse, live scheduling, continuous rotator travel across north, and Hamlib pointing and stop commands.
 
 [Satellite.js orbital elements and propagation](https://shashwatak.github.io/satellite-js/docs/intro) · [CelesTrak GP data](https://celestrak.org/NORAD/documentation/gp-data-formats.php) · [Hamlib rigctld manual](https://github.com/Hamlib/Hamlib/blob/master/doc/man1/rigctld.1)
+
+## License
+
+Satellite Station's original code is available under [The Unlicense](UNLICENSE). Third-party components retain their own terms, including the [Inter font license](desktop/assets/fonts/OFL.txt), [Android notices](desktop/android/NOTICE), and [map data attributions](desktop/README.md).
