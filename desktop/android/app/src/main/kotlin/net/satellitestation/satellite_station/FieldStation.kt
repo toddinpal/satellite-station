@@ -86,6 +86,7 @@ class FieldStation(private val activity: MainActivity) {
                             call.argument<Int>("txHz"), call.argument<String>("txMode"),
                             call.argument<Int>("toneTenthsHz"),
                             (call.argument<Int>("txIntervalSeconds") ?: 20).coerceIn(5, 120) * 1_000L,
+                            call.argument<Boolean>("dialMoved") == true,
                         )
                         if (press.get() == null && foreground) rig.tune(target) { foreground && press.get() == null }
                     }

@@ -1,5 +1,5 @@
-import { eciToEcf, eciToGeodetic, ecfToLookAngles, gstime, propagate, radiansToDegrees } from "satellite.js";
-import type { ObserverProfile, TrackingProfile } from "./profile.js";
+import { eciToEcf, eciToGeodetic, ecfToLookAngles, geodeticToEcf, gstime, propagate, radiansToDegrees } from "satellite.js";
+import type { LinearTuning, ObserverProfile, TrackingProfile } from "./profile.js";
 import type { SatRec } from "satellite.js";
 
 const LIGHT_SPEED_KM_S = 299_792.458;
@@ -19,7 +19,7 @@ function orbitPosition(orbit: SatRec, timeMs: number) {
   if (state === null) {
     throw new Error(`SGP4 propagation failed at ${time.toISOString()} (code ${orbit.error}).`);
   }
-  return { position: state.position, siderealTime: gstime(time) };
+  return { position: state.position, siderealTime: gstime(time), anomaly: state.meanElements.mm };
 }
 
 function stationLook(observer: ObserverProfile["observer"], state: ReturnType<typeof orbitPosition>, timeMs: number) {
@@ -43,6 +43,26 @@ export function correctedFrequencies(downlinkHz: number | undefined, uplinkHz: n
   };
 }
 
+export function linearFrequencies(
+  center: { downlinkHz?: number; uplinkHz?: number },
+  rangeRateKmS: number,
+  tuning: LinearTuning,
+  dialOffsetHz: number,
+) {
+  const downlink = center.downlinkHz === undefined ? undefined : center.downlinkHz + dialOffsetHz;
+  const uplink = center.uplinkHz === undefined ? undefined : center.uplinkHz + tuning.uplinkCalibrationHz +
+    (tuning.inverting ? -dialOffsetHz : dialOffsetHz);
+  const { rxHz, txHz } = correctedFrequencies(downlink, uplink, rangeRateKmS);
+  return {
+    rxHz: rxHz === undefined ? undefined : Math.round(rxHz - tuning.receiveConverterHz),
+    txHz: txHz === undefined ? undefined : Math.round(txHz - tuning.transmitConverterHz),
+  };
+}
+
+export function satelliteDialOffset(groundDeltaHz: number, rangeRateKmS: number) {
+  return groundDeltaHz / (1 - rangeRateKmS / LIGHT_SPEED_KM_S);
+}
+
 export function pointingDegrees(look: ReturnType<typeof lookAt>) {
   return {
     azimuthDeg: (radiansToDegrees(look.azimuth) + 360) % 360,
@@ -56,16 +76,24 @@ export function trackAt(profile: TrackingProfile, timeMs: number) {
   const subpoint = eciToGeodetic(state.position, state.siderealTime);
   // One-second centered difference in station-relative range includes Earth's rotation.
   const rangeRateKmS = lookAt(profile, timeMs + 500).rangeSat - lookAt(profile, timeMs - 500).rangeSat;
+  const station = geodeticToEcf(profile.observer);
+  const { x, y, z } = eciToEcf(state.position, state.siderealTime);
+  const nadirProjection = (x * (x - station.x) + y * (y - station.y) + z * (z - station.z)) /
+    (Math.hypot(x, y, z) * look.rangeSat);
   return {
     ...pointingDegrees(look),
     rangeKm: look.rangeSat,
     rangeRateKmS,
+    orbitPhase: ((state.anomaly / (2 * Math.PI) % 1 + 1) % 1) * 256,
+    nadirSquintDeg: radiansToDegrees(Math.acos(Math.max(-1, Math.min(1, nadirProjection)))),
     satelliteLatitudeDeg: radiansToDegrees(subpoint.latitude),
     satelliteLongitudeDeg: radiansToDegrees(subpoint.longitude),
     satelliteHeightKm: subpoint.height,
     downlinkMode: profile.downlinkMode,
     uplinkMode: profile.uplinkMode,
-    ...correctedFrequencies(profile.downlinkHz, profile.uplinkHz, rangeRateKmS),
+    ...(profile.linearTuning
+      ? linearFrequencies(profile, rangeRateKmS, profile.linearTuning, 0)
+      : correctedFrequencies(profile.downlinkHz, profile.uplinkHz, rangeRateKmS)),
   };
 }
 

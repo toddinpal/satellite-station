@@ -62,13 +62,15 @@ fun main() {
     val changed = target.copy(rxHz = 437_803_200, txHz = 145_989_100)
     radio.tune(changed) { true }
     check(cat.read("FA") == "437803200" && cat.read("FB") == "145989000")
+    radio.tune(changed.copy(txHz = 145_988_900, dialMoved = true)) { true }
+    check(cat.read("FB") == "145988900" && cat.writes.count { it == "SV" } == swaps)
     clock = 20_001
     radio.tune(changed) { true }
     check(cat.read("FB") == "145989100" && cat.writes.count { it == "SV" } == swaps)
 
     cat.ptt = "2"
     val beforeExternalPtt = cat.writes.toList()
-    radio.tune(target) { true }
+    radio.tune(target.copy(dialMoved = true)) { true }
     check(cat.writes == beforeExternalPtt)
     cat.ptt = "0"
 

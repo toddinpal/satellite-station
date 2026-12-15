@@ -355,6 +355,7 @@ StationMessage _target(StationMessage row) => {
     'uplinkMode',
     'uplinkToneHz',
     'satnogsId',
+    'linearTuning',
   ])
     if (row[key] != null) key: row[key],
   if (row['alternatives'] case final List presets when presets.isNotEmpty)

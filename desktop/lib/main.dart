@@ -2,7 +2,8 @@ import 'dart:async';
 import 'dart:math' as math;
 import 'dart:ui' show AppExitResponse, FontFeature;
 
-import 'package:flutter/foundation.dart' show mapEquals;
+import 'package:flutter/foundation.dart'
+    show defaultTargetPlatform, mapEquals, TargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:qr_flutter/qr_flutter.dart';
@@ -15,11 +16,13 @@ import 'field_hardware_panel.dart';
 import 'field_transponder_dialog.dart';
 import 'keplerian_sources.dart';
 import 'local_station_connection.dart';
+import 'operator_reports.dart';
 import 'pass_announcements.dart';
 import 'pass_path_dialog.dart';
 import 'satellite_tooltip.dart';
 import 'sky_plot.dart';
 import 'station_settings.dart';
+import 'station_dde.dart';
 import 'station_theme.dart';
 import 'world_plot.dart';
 
@@ -93,6 +96,7 @@ class Satellite {
     this.alternatives = const [],
     this.satnogsId,
     this.uplinkToneHz,
+    this.linearTuning,
   ]);
   factory Satellite.fromJson(StationMessage json) => Satellite(
     json['noradId'] as int,
@@ -113,6 +117,7 @@ class Satellite {
     (json['alternatives'] as List?)?.cast<StationMessage>() ?? const [],
     json['satnogsId'] as String?,
     json['uplinkToneHz'] as num?,
+    json['linearTuning'] as StationMessage?,
   );
 
   final int id;
@@ -133,6 +138,7 @@ class Satellite {
   final List<StationMessage> alternatives;
   final String? satnogsId;
   final num? uplinkToneHz;
+  final StationMessage? linearTuning;
 }
 
 class StationScreen extends StatefulWidget {
@@ -185,6 +191,18 @@ class _StationScreenState extends State<StationScreen> {
   String? _name;
   StationMessage? _activePass;
   bool _replayPass = false;
+  String? _celestialBody;
+  List<int> _satellitePriority = const [];
+  bool _priorityRunning = false;
+  bool _priorityOwnsPass = false;
+  int? _priorityRequest;
+  DateTime? _priorityRefreshAt;
+  DateTime? _lastPriorityHandoff;
+  List<StationMessage> _priorityPasses = const [];
+  bool _ddeEnabled = false;
+  bool _trimRequested = false;
+  String? _livePresetId;
+  ({int id, String? preset, int hz})? _calibrationToSave;
   String? _visibleAt;
   String? _stationLocation;
   ({num latitude, num longitude})? _observerPosition;
@@ -325,6 +343,22 @@ class _StationScreenState extends State<StationScreen> {
 
   void _receive(StationMessage event) {
     if (!mounted) return;
+    if (_priorityRequest != null &&
+        event['requestId'] == _priorityRequest &&
+        (event['type'] == 'operatorReport' ||
+            (event['type'] == 'error' &&
+                event['operation'] == 'operatorReport'))) {
+      setState(() {
+        _priorityRequest = null;
+        _priorityRefreshAt = DateTime.now().add(const Duration(minutes: 5));
+        if (event['type'] == 'operatorReport') {
+          _priorityPasses = (event['rows'] as List).cast<StationMessage>();
+        } else if (_priorityRunning) {
+          _notice = 'Priority schedule unavailable. ${event['message']}';
+        }
+      });
+      return;
+    }
     if (event['type'] == 'passBoundary') {
       final name = _name;
       if (_busy && !_replayPass && _phase != 'stopping' && name != null) {
@@ -351,6 +385,7 @@ class _StationScreenState extends State<StationScreen> {
           _stationControlManaged = true;
           _stationControlAllowed = event['allowed'] == true;
           if (!_stationControlAllowed) {
+            _priorityRunning = false;
             _ready = false;
             _addingSatelliteId = null;
             _busy = false;
@@ -598,11 +633,22 @@ class _StationScreenState extends State<StationScreen> {
           _phase = event['phase'] as String;
           _name = (event['name'] as String?) ?? _name;
           if (event['pass'] case final StationMessage pass) _activePass = pass;
+        case 'priorityHandoff':
+          if (_busy && event['approved'] == true) _phase = 'stopping';
         case 'sample':
           _preview = null;
           _previewRequest = null;
           _previewError = null;
           _sample = event;
+          if (_runningSatellite case final satellite? when _trimRequested) {
+            if (event['uplinkCalibrationHz'] case final num trim) {
+              _calibrationToSave = (
+                id: satellite.id,
+                preset: _livePresetId,
+                hz: trim.round(),
+              );
+            }
+          }
           if (event['beforeAos'] != true) {
             final point = SkyPoint(
               (event['azimuthDeg'] as num).toDouble(),
@@ -630,6 +676,8 @@ class _StationScreenState extends State<StationScreen> {
           }
         case 'done':
           _busy = false;
+          _priorityOwnsPass = false;
+          _celestialBody = null;
           _runningSatellite = null;
           if (_selectionChangedDuringPass) {
             _selectionChangedDuringPass = false;
@@ -654,6 +702,7 @@ class _StationScreenState extends State<StationScreen> {
         case 'error':
           final operation = event['operation'];
           if (operation == 'orbitStatus') break;
+          if (operation == 'operatorReport') break;
           if (operation == 'refreshKeps') {
             if (_kepsRefreshProvider case final String provider
                 when event['requestId'] == _kepsRequest) {
@@ -685,7 +734,10 @@ class _StationScreenState extends State<StationScreen> {
             break;
           }
           _error = event['message'] as String?;
-          if (operation == 'live' || operation == 'replay') _busy = false;
+          if (operation == 'live' || operation == 'replay') {
+            _busy = false;
+            _priorityRunning = false;
+          }
           if (operation == 'startup') {
             _ready = false;
             _savingSettings = false;
@@ -711,6 +763,16 @@ class _StationScreenState extends State<StationScreen> {
         _addingSatelliteId != null &&
         event['addedId'] == _addingSatelliteId) {
       _satelliteAdded(event['addedPresetId'] as String?);
+    }
+    if (_ddeEnabled &&
+        const {
+          'phase',
+          'sample',
+          'preview',
+          'done',
+          'error',
+        }.contains(event['type'])) {
+      unawaited(_updateDde());
     }
     if (readKepsStatus) _requestKepsStatus();
     if (refreshPreview) _loadPreview(_selected);
@@ -1050,6 +1112,7 @@ class _StationScreenState extends State<StationScreen> {
     final now = DateTime.now();
     final previous = _passClock.value;
     _passClock.value = now;
+    if (_priorityRunning) _priorityTick(now);
     final keps = _kepsTimes[_kepsProvider];
     if (_ready && _kepsRefreshProvider == null && keps != null) {
       final refreshAt = DateTime.tryParse(_nextKepsRefresh ?? '');
@@ -1172,7 +1235,7 @@ class _StationScreenState extends State<StationScreen> {
     );
   }
 
-  void _start({bool demo = false}) {
+  void _start({bool demo = false, bool priority = false, String? priorityAos}) {
     if (!_ready || _homing || _field?.hardware.homing == true) return;
     final satellite = _selected;
     if (!demo && satellite == null) return;
@@ -1212,6 +1275,10 @@ class _StationScreenState extends State<StationScreen> {
     }
     setState(() {
       _busy = true;
+      _trimRequested = false;
+      _livePresetId = demo ? null : _selectedOperatingPreset?['id'] as String?;
+      _priorityOwnsPass = priority;
+      if (!priority) _priorityRunning = false;
       _runningSatellite = demo ? null : satellite;
       _selectionChangedDuringPass = false;
       _scanning = false;
@@ -1245,10 +1312,11 @@ class _StationScreenState extends State<StationScreen> {
         'noradId': satellite!.id,
         if (_selectedOperatingPreset?['id'] case final String preset)
           'presetId': preset,
-        'group': _group,
+        'group': priority ? (_isNoaa(satellite) ? 'noaa' : 'all') : _group,
         'minimumElevation': _minimumElevation,
         'source': _source,
-        if (satellite.aos case final String startsAt) 'startsAt': startsAt,
+        if ((priority ? priorityAos : satellite.aos) case final String startsAt)
+          'startsAt': startsAt,
         if (mhz != null) 'downlinkHz': (mhz * 1e6).round(),
         if (_useRadio) ...{'rig': _radio, 'vfo': _vfo},
         if (_useRadio && _splitCat) ...{
@@ -1263,8 +1331,345 @@ class _StationScreenState extends State<StationScreen> {
   }
 
   void _stop() {
-    setState(() => _phase = 'stopping');
+    setState(() {
+      _phase = 'stopping';
+      _priorityRunning = false;
+    });
     widget.connection.send({'command': 'stop'});
+  }
+
+  void _priorityTick(DateTime now) {
+    if (!_ready || !_stationControlAllowed || _homing || _savingSettings)
+      return;
+    if (_priorityRequest == null &&
+        (_priorityRefreshAt == null || !now.isBefore(_priorityRefreshAt!))) {
+      _priorityRequest = now.microsecondsSinceEpoch;
+      widget.connection.send({
+        'command': 'operatorReport',
+        'requestId': _priorityRequest,
+        'kind': 'passes',
+        'priorityIds': _satellitePriority,
+        'group': 'all',
+        'source': _source,
+        'minimumElevation': _minimumElevation,
+        'hours': 12,
+      });
+    }
+    final nowUtc = now.toUtc();
+    final choices = _priorityPasses.where((row) {
+      final aos = DateTime.tryParse(row['sortAt'] as String? ?? '');
+      final los = DateTime.tryParse(row['los'] as String? ?? '');
+      return aos != null &&
+          los != null &&
+          nowUtc.isBefore(los) &&
+          !aos.isAfter(nowUtc.add(Duration(seconds: _busy ? 0 : 180))) &&
+          _satellitePriority.contains(row['noradId']);
+    }).toList();
+    if (choices.isEmpty) return;
+    choices.sort((a, b) {
+      final nowA = DateTime.parse(a['sortAt'] as String).isAfter(nowUtc);
+      final nowB = DateTime.parse(b['sortAt'] as String).isAfter(nowUtc);
+      if (nowA != nowB) return nowA ? 1 : -1;
+      if (nowA) return (a['sortAt'] as String).compareTo(b['sortAt'] as String);
+      return _satellitePriority
+          .indexOf(a['noradId'] as int)
+          .compareTo(_satellitePriority.indexOf(b['noradId'] as int));
+    });
+    final choice = choices.first;
+    final satellite = _saved
+        .where((row) => row.id == choice['noradId'])
+        .firstOrNull;
+    if (satellite == null) return;
+    if (_busy) {
+      final current = _runningSatellite?.id;
+      if (_phase != 'stopping' &&
+          _priorityOwnsPass &&
+          current != null &&
+          _satellitePriority.indexOf(satellite.id) <
+              _satellitePriority.indexOf(current) &&
+          (_lastPriorityHandoff == null ||
+              now.difference(_lastPriorityHandoff!) >=
+                  const Duration(seconds: 5))) {
+        _lastPriorityHandoff = now;
+        widget.connection.send({'command': 'priorityHandoff'});
+      }
+      return;
+    }
+    _select(satellite);
+    _start(priority: true, priorityAos: choice['aos'] as String?);
+    if (!_busy) setState(() => _priorityRunning = false);
+  }
+
+  Future<void> _configurePriority() async {
+    final ids = _satellitePriority
+        .where((id) => _saved.any((row) => row.id == id))
+        .toList();
+    final selected = await showDialog<List<int>>(
+      context: context,
+      builder: (context) => StatefulBuilder(
+        builder: (context, refresh) => AlertDialog(
+          title: const Text('Satellite priorities'),
+          content: SizedBox(
+            width: 420,
+            height: 320,
+            child: Column(
+              children: [
+                DropdownButtonFormField<int>(
+                  key: ValueKey(ids.length),
+                  isExpanded: true,
+                  decoration: const InputDecoration(
+                    labelText: 'Add saved satellite',
+                  ),
+                  items: [
+                    for (final satellite in _saved.where(
+                      (row) => !ids.contains(row.id),
+                    ))
+                      DropdownMenuItem(
+                        value: satellite.id,
+                        child: Text(
+                          satellite.name,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                  ],
+                  onChanged: ids.length >= 30
+                      ? null
+                      : (id) => refresh(() => ids.add(id!)),
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  'Drag the highest priority to the top. Handoffs wait for the radio to return to receive.',
+                ),
+                Expanded(
+                  child: ReorderableListView.builder(
+                    itemCount: ids.length,
+                    onReorderItem: (oldIndex, newIndex) => refresh(() {
+                      ids.insert(newIndex, ids.removeAt(oldIndex));
+                    }),
+                    itemBuilder: (context, index) {
+                      final id = ids[index];
+                      return ListTile(
+                        key: ValueKey(id),
+                        dense: true,
+                        title: Text(
+                          '${index + 1}. ${_saved.firstWhere((row) => row.id == id).name}',
+                        ),
+                        leading: IconButton(
+                          tooltip: 'Remove priority',
+                          icon: const Icon(Icons.remove_circle_outline),
+                          onPressed: () => refresh(() => ids.removeAt(index)),
+                        ),
+                      );
+                    },
+                  ),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(context, ids),
+              child: const Text('Save order'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (mounted && selected != null)
+      _saveDisplayPreferences(satellitePriority: selected);
+  }
+
+  Widget _operatorMenu() => PopupMenuButton<String>(
+    tooltip: 'Operator tools',
+    icon: const Icon(Icons.tune_outlined),
+    onSelected: (action) {
+      if (action == 'reports') {
+        showDialog<void>(
+          context: context,
+          builder: (context) => OperatorReports(
+            connection: widget.connection,
+            satellite: _selected?.name,
+            preview: _sample ?? _preview,
+            celestial: _field == null,
+            station: {
+              'group': _group,
+              'source': _source,
+              'minimumElevation': _minimumElevation,
+              if (_selected case final satellite?) 'noradId': satellite.id,
+              if (_selectedOperatingPreset?['id'] case final String id)
+                'presetId': id,
+            },
+          ),
+        );
+      } else if (action == 'priority') {
+        unawaited(_configurePriority());
+      } else if (action == 'followPriority') {
+        setState(() {
+          _priorityRunning = !_priorityRunning;
+          _priorityRefreshAt = null;
+          _priorityPasses = const [];
+        });
+        if (_priorityRunning) _priorityTick(DateTime.now());
+      } else if (action == 'dde') {
+        setState(() => _ddeEnabled = !_ddeEnabled);
+        unawaited(_updateDde());
+      } else if (action == 'saveCalibration') {
+        _saveUplinkCalibration();
+      } else if (action == 'Sun' || action == 'Moon') {
+        unawaited(_trackCelestial(action));
+      }
+    },
+    itemBuilder: (context) => [
+      PopupMenuItem(
+        value: 'reports',
+        enabled: _ready && (!_stationControlManaged || _stationControlAllowed),
+        child: const Text('Pass reports and ephemerides'),
+      ),
+      PopupMenuItem(
+        value: 'priority',
+        enabled: _canEditSettings && !_priorityRunning,
+        child: const Text('Satellite priorities'),
+      ),
+      PopupMenuItem(
+        value: 'followPriority',
+        enabled:
+            _priorityRunning ||
+            (_canEditSettings && _satellitePriority.isNotEmpty),
+        child: Text(
+          _priorityRunning
+              ? 'Stop automatic handoff'
+              : 'Start priority tracking',
+        ),
+      ),
+      if (_field == null)
+        for (final body in ['Sun', 'Moon'])
+          PopupMenuItem(
+            value: body,
+            enabled:
+                _canEditSettings &&
+                _rotatorCanMove &&
+                (!_stationControlManaged || _stationControlAllowed),
+            child: Text('Point at the $body'),
+          ),
+      if (defaultTargetPlatform == TargetPlatform.windows &&
+          widget.remoteActions == null)
+        CheckedPopupMenuItem(
+          value: 'dde',
+          checked: _ddeEnabled,
+          child: const Text('Publish SatPC32-compatible DDE'),
+        ),
+      if (_calibrationToSave != null)
+        PopupMenuItem(
+          value: 'saveCalibration',
+          enabled: _canEditSettings,
+          child: const Text('Save uplink calibration to preset'),
+        ),
+    ],
+  );
+
+  Future<void> _updateDde() async {
+    try {
+      if (_ddeEnabled) {
+        await publishStationDde(
+          _busy ? _name : _selected?.name,
+          _busy ? _sample : _preview,
+        );
+      } else {
+        await stopStationDde();
+      }
+    } on PlatformException catch (error) {
+      if (mounted)
+        setState(() {
+          _ddeEnabled = false;
+          _notice = error.message ?? 'The Windows DDE server could not start.';
+        });
+    } on MissingPluginException {
+      if (mounted)
+        setState(() {
+          _ddeEnabled = false;
+          _notice = 'DDE requires the Windows desktop build.';
+        });
+    }
+  }
+
+  void _saveUplinkCalibration() {
+    final adjustment = _calibrationToSave;
+    if (adjustment == null || !_canEditSettings) return;
+    final saved = _saved.where((item) => item.id == adjustment.id).firstOrNull;
+    if (saved == null) return;
+    final preset = saved.alternatives
+        .where((entry) => entry['id'] == adjustment.preset)
+        .firstOrNull;
+    if (adjustment.preset != null && preset == null) return;
+    final linear =
+        (preset?['linearTuning'] as StationMessage?) ?? saved.linearTuning;
+    final downlink = preset?['downlinkHz'] ?? saved.downlink;
+    if (linear == null || downlink == null) return;
+    widget.connection.send({
+      'command': 'saveTransponder',
+      'noradId': adjustment.id,
+      'presetId': adjustment.preset,
+      'transponder': {
+        'downlinkHz': downlink,
+        'linearTuning': {...linear, 'uplinkCalibrationHz': adjustment.hz},
+      },
+    });
+    setState(() => _calibrationToSave = null);
+  }
+
+  Future<void> _trackCelestial(String body) async {
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text('Follow the $body'),
+        content: Text(
+          'The rotator will follow the $body while it is within the station’s pointing limits.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('Start pointing'),
+          ),
+        ],
+      ),
+    );
+    if (!mounted ||
+        approved != true ||
+        !_canEditSettings ||
+        !_rotatorCanMove ||
+        (_stationControlManaged && !_stationControlAllowed))
+      return;
+    setState(() {
+      _busy = true;
+      _priorityRunning = false;
+      _runningSatellite = null;
+      _celestialBody = body;
+      _replayPass = false;
+      _name = body;
+      _phase = 'loading';
+      _sample = null;
+      _preview = null;
+      _previewRequest = null;
+      _activePass = null;
+      _error = null;
+      _notice = null;
+      _rotatorNotice = null;
+      _trail = const [];
+    });
+    widget.connection.send({
+      'command': 'live',
+      'body': body,
+      'minimumElevation': _minimumElevation,
+      'rotator': _rotator,
+    });
   }
 
   bool get _canEditSettings => _ready && !_busy && !_savingSettings && !_homing;
@@ -1463,6 +1868,9 @@ class _StationScreenState extends State<StationScreen> {
     _mapView = MapView.fromMessage(values['mapView']);
     _heardOnly = values['heardOnly'] == true;
     _heardHours = values['heardHours'] as int? ?? 24;
+    _satellitePriority =
+        (values['satellitePriority'] as List?)?.cast<int>() ??
+        _satellitePriority;
   }
 
   void _setUseRotator(bool enabled) {
@@ -1495,6 +1903,7 @@ class _StationScreenState extends State<StationScreen> {
     MapView? mapView,
     bool? heardOnly,
     int? heardHours,
+    List<int>? satellitePriority,
   }) {
     final changes = {
       if (plot != null) 'plot': plot,
@@ -1504,6 +1913,7 @@ class _StationScreenState extends State<StationScreen> {
       if (mapView != null) 'mapView': mapView.toMessage(),
       if (heardOnly != null) 'heardOnly': heardOnly,
       if (heardHours != null) 'heardHours': heardHours,
+      if (satellitePriority != null) 'satellitePriority': satellitePriority,
     };
     setState(() {
       if (plot != null) _plot = plot;
@@ -1512,6 +1922,7 @@ class _StationScreenState extends State<StationScreen> {
       if (mapView != null) _mapView = mapView;
       if (heardOnly != null) _heardOnly = heardOnly;
       if (heardHours != null) _heardHours = heardHours;
+      if (satellitePriority != null) _satellitePriority = satellitePriority;
       _stationSettings = {
         ..._stationSettings,
         'preferences': {
@@ -1587,6 +1998,7 @@ class _StationScreenState extends State<StationScreen> {
                     icon: const Icon(Icons.qr_code_2_rounded),
                     label: const Text('Phone pairing'),
                   ),
+                if (widget.remoteActions == null) _operatorMenu(),
                 if (widget.remoteActions == null)
                   IconButton(
                     visualDensity: VisualDensity.compact,
@@ -1721,7 +2133,12 @@ class _StationScreenState extends State<StationScreen> {
     'stopped' => 'Stopped',
     'complete' => 'Pass complete',
     'error' => 'Check station',
-    _ => _ready ? 'Ready' : 'Connecting',
+    _ =>
+      _priorityRunning
+          ? 'Priority tracking armed'
+          : _ready
+          ? 'Ready'
+          : 'Connecting',
   };
 
   List<Satellite> _heardFilter(List<Satellite> satellites) {
@@ -2557,7 +2974,7 @@ class _StationScreenState extends State<StationScreen> {
             fallback: displayedSatellite?.name,
           ),
           const SizedBox(height: 4),
-          _passSummary(prominent: mobile),
+          if (_celestialBody == null) _passSummary(prominent: mobile),
           if (_queuedSatellite case final satellite?) ...[
             const SizedBox(height: 3),
             _queuedSatelliteNotice(satellite),
@@ -2823,6 +3240,7 @@ class _StationScreenState extends State<StationScreen> {
               ),
             ),
           hardware,
+          Align(alignment: Alignment.centerRight, child: _operatorMenu()),
           const SizedBox(height: 8),
           OutlinedButton.icon(
             style: OutlinedButton.styleFrom(minimumSize: const Size(0, 48)),
@@ -3156,6 +3574,7 @@ class _StationScreenState extends State<StationScreen> {
           'downlinkMode': saved.downlinkMode,
           'uplinkMode': saved.uplinkMode,
           'uplinkToneHz': saved.uplinkToneHz,
+          'linearTuning': saved.linearTuning,
         };
     final changes = await editFieldTransponder(
       context,
@@ -3229,6 +3648,30 @@ class _StationScreenState extends State<StationScreen> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           const _Heading('Pass controls'),
+          if (sample?['linearDialOffsetHz'] case final num offset)
+            Text('Linked dial · ${offset >= 0 ? '+' : ''}${offset.round()} Hz'),
+          if (_busy &&
+              _phase == 'tracking' &&
+              _useRadio &&
+              _splitCat &&
+              sample?['uplinkCalibrationHz'] is num)
+            Wrap(
+              crossAxisAlignment: WrapCrossAlignment.center,
+              children: [
+                Text('Uplink trim ${sample!['uplinkCalibrationHz']} Hz'),
+                for (final delta in [-100, -10, 10, 100])
+                  TextButton(
+                    onPressed: () {
+                      _trimRequested = true;
+                      widget.connection.send({
+                        'command': 'adjustLinearUplink',
+                        'deltaHz': delta,
+                      });
+                    },
+                    child: Text(delta > 0 ? '+$delta' : '$delta'),
+                  ),
+              ],
+            ),
           const SizedBox(height: 6),
           if (saved != null && saved.alternatives.isNotEmpty)
             DropdownButtonFormField<String>(

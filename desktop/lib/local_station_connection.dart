@@ -10,6 +10,7 @@ import 'bridge.dart';
 import 'field_catalog.dart';
 import 'field_hardware.dart';
 import 'local_orbits.dart';
+import 'observer_geometry.dart';
 
 const _groups = {
   'all': 'All amateur',
@@ -55,6 +56,9 @@ class LocalStationConnection implements StationConnection {
   final FieldCatalog catalog;
   final bool _ownsCatalog;
   StreamSubscription<void>? _catalogChanges;
+  void Function(int)? _adjustLinearUplink;
+  bool _passControlsRadio = false;
+  bool _checkingHandoff = false;
   final DateTime Function() now;
   final Future<String> Function(Uri)? download;
   final _events = StreamController<StationMessage>.broadcast();
@@ -285,7 +289,10 @@ class LocalStationConnection implements StationConnection {
           );
     return {
       ...target,
-      if (request['downlinkHz'] case final num rx) 'downlinkHz': rx,
+      if (request['downlinkHz'] case final num rx) ...{
+        'downlinkHz': rx,
+        'linearTuning': null,
+      },
     };
   }
 
@@ -301,28 +308,13 @@ class LocalStationConnection implements StationConnection {
 
   StationMessage _observerCoordinates(StationMessage value) {
     if (value['grid'] case final String locator) {
-      final grid = locator.trim().toUpperCase();
-      if (!RegExp(r'^[A-R]{2}\d{2}(?:[A-X]{2}(?:\d{2})?)?$').hasMatch(grid)) {
+      final center = gridCenter(locator);
+      if (center == null) {
         throw StateError('Enter a valid Maidenhead locator.');
       }
-      double center(int axis) {
-        var degrees =
-            (grid.codeUnitAt(axis) - 65) * 10.0 + int.parse(grid[axis + 2]);
-        var size = 1.0;
-        if (grid.length >= 6) {
-          size /= 24;
-          degrees += (grid.codeUnitAt(axis + 4) - 65) * size;
-        }
-        if (grid.length == 8) {
-          size /= 10;
-          degrees += int.parse(grid[axis + 6]) * size;
-        }
-        return degrees + size / 2 - 90;
-      }
-
       return {
-        'latitudeDeg': center(1),
-        'longitudeDeg': center(0) * 2,
+        'latitudeDeg': center.latitude,
+        'longitudeDeg': center.longitude,
         'heightM': value['heightM'] ?? 0,
       };
     }
@@ -481,6 +473,60 @@ class LocalStationConnection implements StationConnection {
             'requestId': requestId,
             ...result,
           });
+        case 'operatorReport':
+          final kind = request['kind'];
+          if (kind != 'passes' && kind != 'positions') {
+            throw StateError(
+              'Celestial ephemerides require the station engine.',
+            );
+          }
+          final ids =
+              (request['priorityIds'] as List?)?.cast<int>() ??
+              (kind == 'passes' && request['allSaved'] == true
+                  ? _saved.toList()
+                  : [request['noradId'] as int]);
+          final available = await _elements(request);
+          final observer = _site();
+          final time = now();
+          final from =
+              DateTime.tryParse(request['from'] as String? ?? '')?.toUtc() ??
+              time;
+          final until = from.add(
+            Duration(hours: (request['hours'] as int? ?? 24).clamp(1, 168)),
+          );
+          final step = Duration(
+            minutes: (request['stepMinutes'] as int? ?? 5).clamp(1, 60),
+          );
+          final minimum = _minimum(request);
+          final grid = gridCenter(request['secondGrid'] as String? ?? '');
+          final selected = <(LocalElements, StationMessage)>[];
+          final unavailable = <int>[];
+          for (final id in ids) {
+            final record = available[id];
+            if (record == null || !record.freshAt(time)) {
+              unavailable.add(id);
+              continue;
+            }
+            selected.add((record, _target({...request, 'noradId': id})));
+          }
+          if (selected.isEmpty)
+            throw StateError('Keps unavailable for the selected satellites.');
+          final rows = await _localReport(
+            selected,
+            observer,
+            from,
+            until,
+            minimum,
+            step,
+            grid,
+            kind == 'passes',
+          );
+          _emit({
+            'type': 'operatorReport',
+            'requestId': requestId,
+            'rows': rows,
+            'unavailable': unavailable,
+          });
         case 'previewPath':
           final observer = _site();
           final record = _targetElements(
@@ -505,9 +551,12 @@ class LocalStationConnection implements StationConnection {
           _previewGeneration++;
           _preview?.cancel();
           _live?.cancel();
+          _adjustLinearUplink = null;
           final generation = ++_liveGeneration;
           await _runPass(request, generation);
         case 'stop':
+          _adjustLinearUplink = null;
+          _passControlsRadio = false;
           _liveGeneration++;
           _live?.cancel();
           try {
@@ -517,6 +566,30 @@ class LocalStationConnection implements StationConnection {
             ]);
           } finally {
             _emit({'type': 'done', 'stopped': true});
+          }
+        case 'adjustLinearUplink':
+          final adjust = _adjustLinearUplink;
+          if (adjust == null)
+            throw StateError('Start a configured linear Split CAT pass first.');
+          final delta = request['deltaHz'] as int;
+          if (delta.abs() > 1000)
+            throw StateError('Adjust by at most 1,000 Hz at a time.');
+          adjust(delta);
+        case 'priorityHandoff':
+          if (_checkingHandoff) return;
+          _checkingHandoff = true;
+          final generation = _liveGeneration;
+          try {
+            final canStop =
+                _live?.isActive == true &&
+                (!_passControlsRadio || await hardware.confirmReceiving()) &&
+                generation == _liveGeneration;
+            _emit({'type': 'priorityHandoff', 'approved': canStop});
+            if (canStop) await _handle({'command': 'stop'});
+          } on Exception {
+            _emit({'type': 'priorityHandoff', 'approved': false});
+          } finally {
+            _checkingHandoff = false;
           }
       }
     } catch (error) {
@@ -561,7 +634,7 @@ class LocalStationConnection implements StationConnection {
         _emit({
           'type': 'preview',
           'requestId': requestId,
-          ..._sample(orbit, time, target),
+          ..._sample(orbit, time, target, record: record, observer: observer),
           'pass': pass == null ? null : localPassTimes(pass, minimum),
           'elements': record.readout,
         });
@@ -607,10 +680,30 @@ class LocalStationConnection implements StationConnection {
       elements: record.elements,
       observer: observer,
     );
-    final target = replay ? _targets[id] ?? const {} : _target(request);
+    final target = {...(replay ? _targets[id] ?? const {} : _target(request))};
+    final linear = target['linearTuning'] is StationMessage
+        ? {...target['linearTuning'] as StationMessage}
+        : null;
+    if (linear != null) target['linearTuning'] = linear;
     final controlsRadio = !replay && request.containsKey('rig');
+    _passControlsRadio = controlsRadio;
     final split = controlsRadio && request['splitCat'] == true;
     final allowVoice = split && request['fieldVoice'] == true;
+    if (controlsRadio && linear?['followDial'] == true && !split) {
+      throw StateError('Following the receive dial requires Split CAT.');
+    }
+    double dialOffsetHz = 0;
+    int? lastProgrammedRx;
+    var calibrationChanged = false;
+    if (linear != null && split) {
+      _adjustLinearUplink = (delta) {
+        final trim = (linear['uplinkCalibrationHz'] as num? ?? 0) + delta;
+        if (trim.abs() > 250000)
+          throw StateError('Uplink calibration exceeds 250,000 Hz.');
+        linear['uplinkCalibrationHz'] = trim;
+        calibrationChanged = true;
+      };
+    }
     if (split &&
         (target['downlinkHz'] == null ||
             target['uplinkHz'] == null ||
@@ -655,6 +748,8 @@ class LocalStationConnection implements StationConnection {
         final time = replay ? demoTime : now();
         if (time.isAfter(pass.set.utc)) {
           _live?.cancel();
+          _adjustLinearUplink = null;
+          _passControlsRadio = false;
           if (phase == 'tracking') {
             _emit({'type': 'passBoundary', 'boundary': 'los'});
           }
@@ -690,7 +785,32 @@ class LocalStationConnection implements StationConnection {
             'rotator': mountActive,
           });
         }
-        final sample = _sample(orbit, time, target);
+        var dialMoved = false;
+        if (linear?['followDial'] == true &&
+            split &&
+            lastProgrammedRx != null) {
+          final receiveHz = await hardware.linkedReceiveFrequency();
+          if (receiveHz != null && (receiveHz - lastProgrammedRx!).abs() >= 5) {
+            final factor =
+                1 - orbit.lookAngleAt(time).rangeRateKmS / 299792.458;
+            dialOffsetHz += (receiveHz - lastProgrammedRx!) / factor;
+            if (dialOffsetHz.abs() >
+                (linear?['dialRangeHz'] as num? ?? 25000)) {
+              throw StateError(
+                'The receive dial moved outside the saved transponder range.',
+              );
+            }
+            dialMoved = true;
+          }
+        }
+        final sample = _sample(
+          orbit,
+          time,
+          target,
+          record: record,
+          observer: observer,
+          dialOffsetHz: dialOffsetHz,
+        );
         _emit({
           'type': 'sample',
           ...sample,
@@ -704,18 +824,29 @@ class LocalStationConnection implements StationConnection {
           if (split)
             'catPaused':
                 hardware.voiceHeld || hardware.radio?['transmitting'] == true,
+          if (linear != null) 'linearDialOffsetHz': dialOffsetHz.round(),
+          if (linear != null && split)
+            'uplinkCalibrationHz': linear['uplinkCalibrationHz'] ?? 0,
         });
-        if (controlsRadio) {
+        if (controlsRadio && !_checkingHandoff) {
           await hardware.tune(
             sample,
             enabled: () => !_closed && generation == _liveGeneration,
             split: split,
             uplinkToneHz: target['uplinkToneHz'] as num?,
             txIntervalSeconds: request['txUpdateIntervalSeconds'] as int?,
+            dialMoved: dialMoved || calibrationChanged,
             voiceWindowMs: allowVoice && !waiting
                 ? pass.set.utc.difference(time).inMilliseconds
                 : 0,
           );
+          if (split &&
+              hardware.radio?['splitVerified'] == true &&
+              hardware.radio?['transmitting'] == false) {
+            lastProgrammedRx = hardware.radio?['vfoA'] as int?;
+            if (hardware.radio?['vfoB'] == sample['txHz'])
+              calibrationChanged = false;
+          }
         }
         if (mountActive &&
             !waiting &&
@@ -735,6 +866,7 @@ class LocalStationConnection implements StationConnection {
         if (replay) demoTime = demoTime.add(const Duration(seconds: 5));
       } catch (error) {
         _live?.cancel();
+        _adjustLinearUplink = null;
         await Future.wait([
           hardware.stopTracking(),
           hardware.stopRadioTracking(),
@@ -773,16 +905,35 @@ class LocalStationConnection implements StationConnection {
 StationMessage _sample(
   SatelliteObserver orbit,
   DateTime time,
-  StationMessage target,
-) => {
-  ...localSample(orbit, time, target),
-  'groundTrack': [
-    for (var minute = -12; minute <= 12; minute++)
-      if (orbit.subPointAt(time.add(Duration(minutes: minute)))
-          case final point)
-        [point.latitudeDeg, point.longitudeDeg],
-  ],
-};
+  StationMessage target, {
+  required LocalElements record,
+  required Observer observer,
+  double dialOffsetHz = 0,
+}) {
+  final position = localSample(
+    orbit,
+    time,
+    target,
+    dialOffsetHz: dialOffsetHz,
+    record: record,
+  );
+  final geometry = observerGeometry(
+    position,
+    observer.latitudeDeg,
+    observer.longitudeDeg,
+    observerHeightKm: observer.altitudeMeters / 1000,
+  );
+  return {
+    ...position,
+    if (geometry != null) 'nadirSquintDeg': geometry['nadirSquintDeg'],
+    'groundTrack': [
+      for (var minute = -12; minute <= 12; minute++)
+        if (orbit.subPointAt(time.add(Duration(minutes: minute)))
+            case final point)
+          [point.latitudeDeg, point.longitudeDeg],
+    ],
+  };
+}
 
 Future<Pass?> _passInWorker(
   Observer observer,
@@ -796,6 +947,90 @@ Future<Pass?> _passInWorker(
     minimum,
   ),
 );
+
+Future<List<StationMessage>> _localReport(
+  List<(LocalElements, StationMessage)> selected,
+  Observer observer,
+  DateTime from,
+  DateTime until,
+  double minimum,
+  Duration step,
+  ({double latitude, double longitude})? grid,
+  bool passes,
+) => Isolate.run(() {
+  final rows = <StationMessage>[];
+  for (final (record, target) in selected) {
+    final orbit = SatelliteObserver(
+      elements: record.elements,
+      observer: observer,
+    );
+    final second = grid == null
+        ? null
+        : SatelliteObserver(
+            elements: record.elements,
+            observer: Observer(
+              latitudeDeg: grid.latitude,
+              longitudeDeg: grid.longitude,
+            ),
+          );
+    if (passes) {
+      final others =
+          second?.passes(from: from, to: until, minElevationDeg: minimum) ??
+          const <Pass>[];
+      for (final pass in orbit.passes(
+        from: from,
+        to: until,
+        minElevationDeg: minimum,
+      )) {
+        rows.add({
+          'noradId': record.id,
+          'satellite': target['name'] ?? record.name,
+          'sortAt': pass.rise.utc.toIso8601String(),
+          'aos': pass.rise.utc.toIso8601String(),
+          'los': pass.set.utc.toIso8601String(),
+          'peak': pass.culmination.utc.toIso8601String(),
+          'maximumDeg': pass.peakElevationDeg,
+          'durationSeconds': pass.duration.inMilliseconds / 1000,
+          'commonVisibility': [
+            for (final other in others)
+              if (other.rise.utc.isBefore(pass.set.utc) &&
+                  other.set.utc.isAfter(pass.rise.utc))
+                {
+                  'from':
+                      (other.rise.utc.isAfter(pass.rise.utc)
+                              ? other.rise.utc
+                              : pass.rise.utc)
+                          .toIso8601String(),
+                  'through':
+                      (other.set.utc.isBefore(pass.set.utc)
+                              ? other.set.utc
+                              : pass.set.utc)
+                          .toIso8601String(),
+                },
+          ],
+        });
+      }
+    } else {
+      for (var at = from; !at.isAfter(until); at = at.add(step)) {
+        final look = second?.lookAngleAt(at);
+        rows.add({
+          ...localSample(orbit, at, target, record: record),
+          if (look != null)
+            'secondObserver': {
+              'azimuthDeg': look.azimuthDeg,
+              'elevationDeg': look.elevationDeg,
+              'rangeKm': look.rangeKm,
+            },
+        });
+      }
+    }
+  }
+  if (passes)
+    rows.sort(
+      (a, b) => (a['sortAt'] as String).compareTo(b['sortAt'] as String),
+    );
+  return rows;
+});
 
 Future<StationMessage> _pathInWorker(
   Observer observer,

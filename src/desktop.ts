@@ -15,11 +15,14 @@ import { assertFreshEpoch, catalogTargets, isNoaaSatellite, MergedOrbitSource, O
   type CatalogTiming, type LiveElements, type OrbitProvider } from "./orbits.js";
 import { needsMove, planPointing } from "./pointing.js";
 import { numberInRange, parseNoradId, parseUtc, readProfile, type TargetProfile, type TrackingProfile } from "./profile.js";
-import { acquisitionTime, findPass, groundTrack, lookAt, pointingDegrees, trackAt, type Pass } from "./tracking.js";
-import { addStationSatellite, endpoint, isLoopback, loadStationSettings, saveStationSettings, saveStationTransponder, syncStationCatalog } from "./station-settings.js";
+import { acquisitionTime, findPass, groundTrack, linearFrequencies, lookAt, pointingDegrees,
+  satelliteDialOffset, trackAt, type Pass } from "./tracking.js";
+import { addStationSatellite, endpoint, isLoopback, loadStationSettings, priorityIds, saveStationSettings, saveStationTransponder, syncStationCatalog } from "./station-settings.js";
 import { hamlibChoices, HamlibStartupError, probeHamlibPort, restartHamlibDaemon, startHamlibDaemon } from "./hamlib-daemons.js";
 import { home, isCompassHome, returnRotatorHome, rotatorIsHome } from "./rotator-home.js";
 import { mapAstronomy } from "./map-astronomy.js";
+import { celestialPoint } from "./operator-reports.js";
+import { maidenheadCenter } from "./location.js";
 import { desktopGateway, runDesktopGateway } from "./desktop-gateway.js";
 
 type Message = Record<string, unknown>;
@@ -94,8 +97,11 @@ async function main() {
   let pendingHome: { id: number; address: unknown; position: Pointing; expires: number } | undefined;
   let homeSequence = 0;
   let requestSingleTx: ((armed: boolean) => void) | undefined;
+  let adjustCalibration: ((deltaHz: number) => void) | undefined;
+  let checkPriorityHandoff: (() => Promise<boolean>) | undefined;
   let requestRemotePtt: ((lease: number, action: "start" | "keep" | "stop") => Promise<void>) | undefined;
   let lookup: AbortController | undefined;
+  let operatorReportRunning = false;
   let preview: AbortController | undefined;
   let pathPreview: AbortController | undefined;
   let kepsRefresh: AbortController | undefined;
@@ -546,8 +552,9 @@ async function main() {
 
   async function live(options: Message, signal: AbortSignal) {
     const desktopPass = desktopApp && options.gatewayOrigin !== "phone";
-    const noradId = parseNoradId(options.noradId);
-    const rigAddress = endpoint(options.rig, "Radio");
+    const body = options.body === "Sun" || options.body === "Moon" ? options.body : undefined;
+    const noradId = body ? undefined : parseNoradId(options.noradId);
+    const rigAddress = body ? undefined : endpoint(options.rig, "Radio");
     const mountAddress = endpoint(options.rotator, "Rotator");
     const vfo = receiveVfos.find((name) => name === options.vfo);
     const splitCat = options.splitCat === true;
@@ -561,16 +568,20 @@ async function main() {
     if ((splitCat || singleCat) && (!rigAddress || !vfo || !(splitCat ? splitOtherVfo(vfo) : ft817OtherVfo(vfo)))) {
       throw new Error(`${radioLabel} requires a radio connection and ${splitCat ? "a paired receive VFO" : "VFOA or VFOB"}.`);
     }
-    const saved = savedTarget(noradId, options.presetId);
+    const saved = noradId === undefined ? undefined : savedTarget(noradId, options.presetId);
     const target: TargetProfile = {
-      name: saved?.name ?? `NORAD ${noradId}`,
+      name: body ?? saved?.name ?? `NORAD ${noradId}`,
       downlinkHz: options.downlinkHz === undefined
         ? saved?.downlinkHz
         : numberInRange(options.downlinkHz, "Downlink frequency", 1_000, 100e9),
       uplinkHz: options.downlinkHz === undefined ? saved?.uplinkHz : undefined,
       downlinkMode: saved?.downlinkMode,
       uplinkMode: options.downlinkHz === undefined ? saved?.uplinkMode : undefined,
+      linearTuning: options.downlinkHz === undefined ? saved?.linearTuning : undefined,
     };
+    const linear = target.linearTuning && { ...target.linearTuning };
+    let dialOffsetHz = 0;
+    let calibrationChanged = false;
     if ((splitCat || singleCat) && (target.downlinkHz === undefined || target.uplinkHz === undefined)) {
       throw new Error(`${radioLabel} requires saved receive and transmit frequencies. Clear any downlink override.`);
     }
@@ -589,6 +600,7 @@ async function main() {
     let lastPoint: Pointing | undefined;
     let splitRetryNotice: number | undefined;
     let radioWork: Promise<boolean | void> | undefined;
+    let checkingHandoff = false;
     const voiceMode = target.uplinkMode?.toUpperCase() ?? "";
     const voiceEnabled = gatewayEngine && options.gatewayOrigin === "phone" && options.remoteVoice === true &&
       splitCat && rigAddress && /^(FM|FMN|FM-N|USB|LSB)$/.test(voiceMode);
@@ -620,6 +632,9 @@ async function main() {
         await connected.requireHardware();
         if (splitCat) await connected.enableSplitControl(txInterval);
         if (singleCat) await connected.enableFt817SingleControl();
+        if (linear?.followDial && (!splitCat || !connected.supportsLinkedDial)) {
+          throw new Error("Following the radio dial requires Split CAT on addressable VFOs.");
+        }
         return connected;
       } catch (error) {
         connected.close();
@@ -686,7 +701,7 @@ async function main() {
         if (voiceHold?.id === lease && !voiceHold.abort.signal.aborted) renewVoice(voiceHold, 1700);
         return;
       }
-      if (!voiceWindowOpen || signal.aborted || voiceHold || !radio?.canRemoteVoicePtt) {
+      if (checkingHandoff || !voiceWindowOpen || signal.aborted || voiceHold || !radio?.canRemoteVoicePtt) {
         throw new Error("Voice PTT is available during a tracked voice pass with verified Split CAT.");
       }
       const receiver = radio;
@@ -734,7 +749,24 @@ async function main() {
           return;
         }
       }
+      let dialMoved = false;
+      if (linear) {
+        if (radio && linear.followDial) {
+          const change = await radio.linkedDialChange();
+          if (change !== 0) {
+            dialOffsetHz += satelliteDialOffset(change, track.rangeRateKmS);
+            if (Math.abs(dialOffsetHz) > linear.dialRangeHz) {
+              throw new Error("The linked dial moved outside the saved transponder range. Select a valid frequency and restart CAT.");
+            }
+            dialMoved = true;
+          }
+        }
+        Object.assign(track, linearFrequencies(target, track.rangeRateKmS, linear, dialOffsetHz));
+      }
       if (!radio || track.rxHz === undefined) return;
+      if (track.rxHz < 1000 || (track.txHz !== undefined && track.txHz < 1000)) {
+        throw new Error("A converter offset put a radio frequency outside the supported range.");
+      }
       if (singleCat && track.txHz !== undefined) {
         singleState = await radio.tuneFt817Single(track.rxHz, track.txHz, target.downlinkMode, target.uplinkMode, signal);
         return;
@@ -745,7 +777,9 @@ async function main() {
         if (!radioModesReady) return false;
       }
       if (splitCat && track.txHz !== undefined) {
-        const tuned = await radio.tuneSplit(track.rxHz, track.txHz, target.downlinkMode, target.uplinkMode, signal);
+        const tuned = await radio.tuneSplit(track.rxHz, track.txHz, target.downlinkMode, target.uplinkMode, signal,
+          dialMoved || calibrationChanged);
+        if (tuned) calibrationChanged = false;
         if (tuned && nextRadioRetry !== Infinity) {
           nextRadioRetry = Infinity;
           if (splitRetryNotice !== undefined) deviceNotices.splice(splitRetryNotice, 1);
@@ -799,6 +833,8 @@ async function main() {
         catTxVfo: splitCat && programmed && vfo ? splitOtherVfo(vfo) : singleTx ? vfo : undefined,
         singleCatState: !beforeAos && singleCat && radio ? singleState : undefined,
         catPaused: splitCat && !!radio && catResult === false,
+        linearDialOffsetHz: linear === undefined ? undefined : Math.round(dialOffsetHz),
+        uplinkCalibrationHz: linear?.uplinkCalibrationHz,
         remoteVoiceReady: voiceWindowOpen && radio?.canRemoteVoicePtt === true });
     }
 
@@ -858,7 +894,7 @@ async function main() {
       }
     }
 
-    async function moveMount(time: number, track: ReturnType<typeof trackAt>) {
+    async function moveMount(time: number, track: Pointing) {
       if (!mount || !route) return;
       const point = route(time, track);
       if (cable) {
@@ -870,11 +906,10 @@ async function main() {
       }
     }
 
-    async function openMount(pass: Pass, profile: TrackingProfile) {
+    async function openMount(pass: Pass, skyAt: (time: number) => Pointing) {
       if (!mountAddress) return;
-      const skyAt = (time: number) => pointingDegrees(lookAt(profile, time));
       if (!cable) {
-        mount = await HamlibRotator.connect(mountAddress);
+        mount ??= await HamlibRotator.connect(mountAddress);
         const position = await mount.position();
         signal.throwIfAborted();
         route = planPointing(pass.startMs, pass.endMs, skyAt, position, station.rotator);
@@ -909,7 +944,7 @@ async function main() {
     }
 
     async function beginMount(pass: Pass, profile: TrackingProfile) {
-      if (!cable) return openMount(pass, profile);
+      if (!cable) return openMount(pass, time => pointingDegrees(lookAt(profile, time)));
       if (mount && route) {
         mountGeneration += 1;
         mountOwned = true;
@@ -924,7 +959,52 @@ async function main() {
     }
     let knownLos = false;
     let returnHome = false;
+    if (!body) {
+      checkPriorityHandoff = async () => {
+        if (signal.aborted || checkingHandoff || voiceHold) return false;
+        if (!rigAddress) return true;
+        checkingHandoff = true;
+        let allowed = false;
+        try {
+          await radioWork;
+          if (!signal.aborted && !voiceHold && radio) {
+            allowed = await radio.confirmReceivingForHandoff();
+          }
+          return allowed;
+        } catch {
+          return false;
+        } finally {
+          if (!allowed) checkingHandoff = false;
+        }
+      };
+    }
     try {
+      if (body) {
+        if (!mountAddress) throw new Error("Enable the rotator before following the Sun or Moon.");
+        const skyAt = (time: number) => celestialPoint(body, station.observer, time);
+        const canPoint = ({ elevationDeg }: Pointing) =>
+          elevationDeg >= minimumElevation && elevationDeg <= station.rotator.maxElevationDeg;
+        if (!canPoint(skyAt(Date.now()))) throw new Error(`The ${body} is outside the configured elevation limits.`);
+        emit({ type: "phase", phase: "tracking", name: body, radio: false, rotator: true });
+        // Check a new five-minute path from a fresh readback before extending the track.
+        while (!signal.aborted) {
+          const startMs = Date.now();
+          if (!canPoint(skyAt(startMs))) break;
+          let endMs = startMs;
+          while (endMs < startMs + 5 * 60_000 && canPoint(skyAt(endMs + 1000))) endMs += 1000;
+          if (endMs === startMs) break;
+          await openMount({ startMs, endMs, startsInProgress: true, endsAtSearchLimit: false }, skyAt);
+          for (let time = Date.now(); time <= endMs; time = Date.now()) {
+            signal.throwIfAborted();
+            const point = skyAt(time);
+            if (!canPoint(point)) return;
+            await moveMount(time, point);
+            emit({ type: "sample", at: iso(time), ...point, mount: lastPoint, celestialBody: body });
+            await delay(1000, undefined, { signal });
+          }
+        }
+        return;
+      }
       let orbit: TrackingProfile["orbit"];
       await trackLivePass({
         observer: station.observer,
@@ -933,7 +1013,7 @@ async function main() {
         notBeforeMs,
         stepMs: 1000,
         signal,
-        loadElements: () => source.satellite(noradId, signal),
+        loadElements: () => source.satellite(noradId!, signal),
         planned(pass, elements) {
           emit({
             type: "phase",
@@ -949,13 +1029,14 @@ async function main() {
         waiting: rigAddress && target.downlinkHz !== undefined ? async (time, track, profile) => {
           await startRadio();
           signal.throwIfAborted();
-          const result = await updateRadio(track);
+          radioWork = checkingHandoff ? Promise.resolve(false) : updateRadio(track);
+          const result = await radioWork;
           signal.throwIfAborted();
           emitSample(time, track, profile.orbit, result, true);
         } : undefined,
         prepare: cable && mountAddress ? async (pass, profile) => {
           try {
-            await openMount(pass, profile);
+            await openMount(pass, time => pointingDegrees(lookAt(profile, time)));
           } catch (error) {
             if (!signal.aborted) noteDevice(`Rotator unavailable: ${errorText(error)}`, "rotator");
             await stopMount();
@@ -975,6 +1056,13 @@ async function main() {
             const connected = radio;
             requestSingleTx = (armed) => connected.requestFt817SingleTx(armed);
           }
+          if (linear && splitCat && radio) {
+            adjustCalibration = (delta) => {
+              linear.uplinkCalibrationHz = numberInRange(linear.uplinkCalibrationHz + delta,
+                "Uplink calibration (Hz)", -250_000, 250_000);
+              calibrationChanged = true;
+            };
+          }
           if (voiceEnabled) {
             voiceWindowOpen = true;
             requestRemotePtt = changeVoice;
@@ -986,7 +1074,7 @@ async function main() {
           emit({ type: "phase", phase: "tracking", radio: !!radio, rotator: !!mount });
         },
         async sample(time, track) {
-          radioWork = voiceHold ? Promise.resolve(false) : updateRadio(track);
+          radioWork = voiceHold || checkingHandoff ? Promise.resolve(false) : updateRadio(track);
           const [rigResult, mountResult] = await Promise.allSettled([
             radioWork,
             moveMount(time, track),
@@ -1003,6 +1091,8 @@ async function main() {
       returnHome = desktopPass && homeAfterPass && knownLos && !!mount;
     } finally {
       voiceWindowOpen = false;
+      adjustCalibration = undefined;
+      checkPriorityHandoff = undefined;
       await releaseVoice().catch(() => {});
       requestRemotePtt = undefined;
       const [, stopped] = await Promise.all([stopRadio(), stopMount()]);
@@ -1094,6 +1184,19 @@ async function main() {
         requestSingleTx(options.armed === true);
         return;
       }
+      if (operation === "adjustLinearUplink") {
+        if (!adjustCalibration) throw new Error("Start a configured linear Split CAT pass before trimming the uplink.");
+        const delta = numberInRange(options.deltaHz, "Uplink trim (Hz)", -1000, 1000);
+        adjustCalibration(Math.round(delta));
+        return;
+      }
+      if (operation === "priorityHandoff") {
+        const active = session;
+        const approved = !!active && !active.signal.aborted && await checkPriorityHandoff?.() === true && session === active;
+        emit({ type: "priorityHandoff", approved });
+        if (approved) active.abort();
+        return;
+      }
       if (operation === "saveRotatorPreference" && desktopApp) {
         if (typeof options.useRotator !== "boolean") throw new Error("Invalid Rotator switch setting.");
         const updated = await storeSettings({ preferences: { useRotator: options.useRotator } });
@@ -1137,6 +1240,7 @@ async function main() {
         if (options.mapView !== undefined) preferences.mapView = options.mapView;
         if (options.plot !== undefined) preferences.plot = options.plot;
         if (options.heardOnly !== undefined) preferences.heardOnly = options.heardOnly;
+        if (options.satellitePriority !== undefined) preferences.satellitePriority = options.satellitePriority;
         if (options.heardHours !== undefined) preferences.heardHours = options.heardHours;
         const updated = await storeSettings({ preferences });
         if (gatewayEngine) emit({ type: "gatewaySettings", settings: updated.settings });
@@ -1198,6 +1302,60 @@ async function main() {
             cableWrap: cable?.snapshot(), rotatorChanged });
         } finally {
           savingSettings = false;
+        }
+        return;
+      }
+      if (operation === "operatorReport") {
+        requestId = options.requestId;
+        if (operatorReportRunning) throw new Error("Wait for the current report to finish.");
+        const kind = options.kind;
+        if (kind !== "passes" && kind !== "positions" && kind !== "Sun" && kind !== "Moon") {
+          throw new Error("Unknown report type.");
+        }
+        const from = options.from === undefined ? Date.now() : parseUtc(String(options.from));
+        const hours = numberInRange(options.hours ?? 24, "Report hours", 1, 168);
+        const until = from + hours * 3_600_000;
+        const step = Math.round(numberInRange(options.stepMinutes ?? 5, "Report interval", 1, 60) * 60_000);
+        const grid = typeof options.secondGrid === "string" && options.secondGrid.trim() ? options.secondGrid.trim() : undefined;
+        if (grid) maidenheadCenter(grid);
+        if (kind !== "passes" && hours > 48) throw new Error("Position and celestial reports cover up to 48 hours.");
+        const source = orbitSource(options.source, selectGroup(options.group));
+        const minimum = trackingElevation(options.minimumElevation, false);
+        const observer = station.observer;
+        operatorReportRunning = true;
+        try {
+          const profiles = [];
+          const unavailable = [];
+          const reportSignal = AbortSignal.timeout(45_000);
+          if (kind === "passes" || kind === "positions") {
+            const ids = options.priorityIds !== undefined ? priorityIds(options.priorityIds) :
+              kind === "passes" && options.allSaved === true
+              ? [...station.satellites.keys()] : [parseNoradId(options.noradId)];
+            if (ids.length > 100) throw new Error("Select a single satellite to report on a catalog of more than 100.");
+            for (const id of ids) {
+              try {
+                const entry = station.satellites.get(id);
+                const selectedSource = entry && isNoaaSatellite(entry) ? orbitSource(options.source, "noaa") : source;
+                const elements = await selectedSource.satellite(id, reportSignal);
+                profiles.push({ noradId: id, observer, name: elements.name,
+                  ...savedTarget(id, ids.length === 1 ? options.presetId : undefined), orbit: elements.orbit });
+              } catch {
+                unavailable.push(id);
+              }
+            }
+            if (!profiles.length) throw new Error("Keplerian data is unavailable for the selected satellites.");
+          }
+          const worker = new Worker(new URL("./operator-report-worker.js", import.meta.url), {
+            execArgv: [], workerData: { kind, profiles, observer, from, until, minimum, step, grid },
+          });
+          try {
+            const [rows] = await once(worker, "message");
+            emit({ type: "operatorReport", requestId, kind, grid, rows, unavailable });
+          } finally {
+            await worker.terminate();
+          }
+        } finally {
+          operatorReportRunning = false;
         }
         return;
       }

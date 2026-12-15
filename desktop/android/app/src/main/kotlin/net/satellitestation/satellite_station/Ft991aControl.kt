@@ -15,6 +15,7 @@ internal data class FieldRadioTarget(
     val txMode: String?,
     val toneTenthsHz: Int?,
     val txIntervalMs: Long,
+    val dialMoved: Boolean = false,
 )
 
 /** Serial executor owns all transactions and retains cleanup state on an I/O failure. */
@@ -74,7 +75,7 @@ internal class Ft991aControl(private var cat: Ft991aCat, private val clock: () -
             prepareUplink(txMode, uplinkTone, allowed)
             setMode(rxMode, allowed)
         }
-        val updateTx = former == null || clock() - txProgrammedAt >= target.txIntervalMs
+        val updateTx = former == null || target.dialMoved || clock() - txProgrammedAt >= target.txIntervalMs
         val txHz = if (updateTx) target.txHz else checkNotNull(former.txHz)
         if (updateTx) {
             setFrequency("FB", txHz, allowed)

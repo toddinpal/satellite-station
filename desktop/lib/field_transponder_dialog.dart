@@ -27,6 +27,27 @@ Future<StationMessage?> _transponderDialog(
   bool imported() => adding && draft.containsKey('satnogsId');
   var uplink = (current['uplinkHz'] as num?)?.toString() ?? '';
   String? uplinkMode = current['uplinkMode'] as String? ?? 'FM';
+  final tuning = {...?current['linearTuning'] as StationMessage?};
+  var useLinear = current['linearTuning'] is StationMessage;
+
+  Widget tuningNumber(
+    String key,
+    String label,
+    int initial,
+    int min,
+    int max,
+  ) => TextFormField(
+    initialValue: '${tuning[key] ?? initial}',
+    keyboardType: const TextInputType.numberWithOptions(signed: true),
+    decoration: InputDecoration(labelText: label, suffixText: 'Hz'),
+    validator: (value) {
+      final number = int.tryParse(value?.trim() ?? '');
+      return number == null || number < min || number > max
+          ? 'Enter $min to $max Hz.'
+          : null;
+    },
+    onSaved: (value) => tuning[key] = int.parse(value!.trim()),
+  );
 
   Widget frequency(String key, String label, {bool optional = false}) {
     final mhz = draft[key] is num
@@ -200,6 +221,61 @@ Future<StationMessage?> _transponderDialog(
                     value?.trim() ?? '',
                   ),
                 ),
+                if (!adding) ...[
+                  CheckboxListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('Linear tuning and converter offsets'),
+                    value: useLinear,
+                    onChanged: (value) =>
+                        setDialogState(() => useLinear = value!),
+                  ),
+                  if (useLinear) ...[
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Inverting transponder'),
+                      value: tuning['inverting'] == true,
+                      onChanged: (value) =>
+                          setDialogState(() => tuning['inverting'] = value!),
+                    ),
+                    CheckboxListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('Follow the receive VFO dial'),
+                      subtitle: const Text('Requires addressable Split CAT'),
+                      value: tuning['followDial'] == true,
+                      onChanged: (value) =>
+                          setDialogState(() => tuning['followDial'] = value!),
+                    ),
+                    if (tuning['followDial'] == true)
+                      tuningNumber(
+                        'dialRangeHz',
+                        'Maximum dial offset',
+                        25000,
+                        100,
+                        250000,
+                      ),
+                    tuningNumber(
+                      'uplinkCalibrationHz',
+                      'Uplink calibration',
+                      0,
+                      -250000,
+                      250000,
+                    ),
+                    tuningNumber(
+                      'receiveConverterHz',
+                      'Receive converter RF minus IF',
+                      0,
+                      -100000000000,
+                      100000000000,
+                    ),
+                    tuningNumber(
+                      'transmitConverterHz',
+                      'Transmit converter RF minus IF',
+                      0,
+                      -100000000000,
+                      100000000000,
+                    ),
+                  ],
+                ],
               ],
             ),
           ),
@@ -213,6 +289,7 @@ Future<StationMessage?> _transponderDialog(
             onPressed: () {
               if (!form.currentState!.validate()) return;
               form.currentState!.save();
+              if (!adding) result['linearTuning'] = useLinear ? tuning : null;
               if (imported()) result['satnogsId'] = draft['satnogsId'];
               if (result['uplinkHz'] == null) {
                 result['uplinkMode'] = null;

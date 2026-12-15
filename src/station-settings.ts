@@ -147,6 +147,7 @@ function preferences(value: unknown) {
     },
     heardOnly: choice(data.heardOnly ?? false, [true, false], "heard-only filter"),
     heardHours: integer(data.heardHours ?? 24, "Last heard window (hours)", 1, amsatHeardMaxHours),
+    satellitePriority: priorityIds(data.satellitePriority),
     vfo: choice(data.vfo ?? "VFOA", receiveVfos, "receive VFO"),
     splitTxSeconds: integer(data.splitTxSeconds ?? FT817_TX_UPDATE_SECONDS, "Split CAT interval", 5, 120),
     minimumElevation: numberInRange(data.minimumElevation ?? 5, "Minimum elevation", 0, 89.9),
@@ -154,6 +155,12 @@ function preferences(value: unknown) {
     plot: choice(data.plot ?? "sky", ["sky", "world"], "default plot"),
     catMode: choice(data.catMode ?? "receive", ["receive", "split", "single"], "CAT mode"),
   };
+}
+
+export function priorityIds(value: unknown): number[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 30) throw new Error("Choose at most 30 priority satellites.");
+  return [...new Set(value.map(parseNoradId))];
 }
 
 function state(data: Record<string, unknown>) {
@@ -189,7 +196,7 @@ async function writeStationProfile(path: string, candidate: Record<string, unkno
 
 const transponderModes = ["FM", "FM-N", "USB", "LSB", "CW", "CW-R", "AM", "DATA-USB", "DATA-LSB", "DATA-FM"];
 
-const radioFields = ["downlinkHz", "uplinkHz", "downlinkMode", "uplinkMode", "uplinkToneHz", "satnogsId"] as const;
+const radioFields = ["downlinkHz", "uplinkHz", "downlinkMode", "uplinkMode", "uplinkToneHz", "satnogsId", "linearTuning"] as const;
 const conflict = Symbol("catalog conflict");
 
 function mergeValue<T>(base: T, phone: T, station: T): T | typeof conflict {

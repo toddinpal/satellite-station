@@ -130,6 +130,20 @@ class FieldHardware extends ChangeNotifier {
   Future<StationMessage> _read(String method, [Object? args]) async =>
       (await channel.invokeMapMethod<String, dynamic>(method, args))!;
 
+  Future<int?> linkedReceiveFrequency() async {
+    if (!radioConnected || voiceHeld) return null;
+    final current = await _read('radioStatus');
+    return current['transmitting'] == false && current['splitVerified'] == true
+        ? current['vfoA'] as int?
+        : null;
+  }
+
+  Future<bool> confirmReceiving() async {
+    if (!radioConnected || voiceHeld) return false;
+    final status = await _read('radioStatus');
+    return !voiceHeld && status['transmitting'] == false;
+  }
+
   Future<void> tune(
     StationMessage sample, {
     required bool Function() enabled,
@@ -137,6 +151,7 @@ class FieldHardware extends ChangeNotifier {
     num? uplinkToneHz,
     int? txIntervalSeconds,
     int voiceWindowMs = 0,
+    bool dialMoved = false,
   }) async {
     if (!radioConnected || !enabled() || sample['rxHz'] is! int) return;
     try {
@@ -149,6 +164,7 @@ class FieldHardware extends ChangeNotifier {
           if (uplinkToneHz != null) 'toneTenthsHz': (uplinkToneHz * 10).round(),
           'txIntervalSeconds': txIntervalSeconds,
           'voiceWindowMs': voiceWindowMs,
+          if (dialMoved) 'dialMoved': true,
         },
       });
       radioError = null;

@@ -7,6 +7,7 @@
 #include <memory>
 
 #include "win32_window.h"
+#include "station_dde.h"
 
 struct ISpVoice;
 
@@ -31,6 +32,7 @@ class FlutterWindow : public Win32Window {
   // The Flutter instance hosted by this window.
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   ISpVoice* voice_ = nullptr;
+  StationDde dde_;
 };
 
 #endif  // RUNNER_FLUTTER_WINDOW_H_

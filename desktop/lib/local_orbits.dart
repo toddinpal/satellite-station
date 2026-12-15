@@ -251,25 +251,51 @@ StationMessage localPassTimes(Pass pass, double minimum) => {
 StationMessage localSample(
   SatelliteObserver orbit,
   DateTime time,
-  StationMessage target,
-) {
+  StationMessage target, {
+  double dialOffsetHz = 0,
+  LocalElements? record,
+}) {
   final look = orbit.lookAngleAt(time);
   final point = orbit.subPointAt(time);
   final rx = target['downlinkHz'] as num?;
   final tx = target['uplinkHz'] as num?;
+  final tuning = target['linearTuning'] as StationMessage?;
   final factor = 1 - look.rangeRateKmS / 299792.458;
-  final correctedRx = rx == null ? null : (rx * factor).round();
+  final correctedRx = rx == null
+      ? null
+      : ((rx + dialOffsetHz) * factor -
+                (tuning?['receiveConverterHz'] as num? ?? 0))
+            .round();
+  final calibration = tuning?['uplinkCalibrationHz'] as num? ?? 0;
+  final uplink = tx == null
+      ? null
+      : tx +
+            calibration +
+            (tuning?['inverting'] == true ? -dialOffsetHz : dialOffsetHz);
+  final correctedTx = uplink == null
+      ? null
+      : (uplink / factor - (tuning?['transmitConverterHz'] as num? ?? 0))
+            .round();
+  final elements = record?.elements;
+  final anomaly = elements == null
+      ? null
+      : elements.meanAnomalyRad +
+            time.difference(elements.epoch).inMilliseconds /
+                60000 *
+                elements.meanMotionRadPerMin;
   return {
     'at': time.toIso8601String(),
     'azimuthDeg': look.azimuthDeg,
     'elevationDeg': look.elevationDeg,
     'rangeKm': look.rangeKm,
+    'rangeRateKmS': look.rangeRateKmS,
+    if (anomaly != null) 'orbitPhase': (anomaly / (2 * math.pi) % 1) * 256,
     'satelliteLatitudeDeg': point.latitudeDeg,
     'satelliteLongitudeDeg': point.longitudeDeg,
     'satelliteHeightKm': point.altitudeKm,
     if (correctedRx != null) 'rxHz': correctedRx,
-    if (rx != null) 'rxDopplerHz': correctedRx! - rx,
-    if (tx != null) 'txHz': (tx / factor).round(),
+    if (rx != null) 'rxDopplerHz': ((rx + dialOffsetHz) * (factor - 1)).round(),
+    if (correctedTx != null) 'txHz': correctedTx,
     'downlinkMode': target['downlinkMode'],
     'uplinkMode': target['uplinkMode'],
   };

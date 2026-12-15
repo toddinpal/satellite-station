@@ -551,7 +551,24 @@ export class HamlibReceiver {
     this.remoteVoice = undefined;
   }
 
-  async tuneSplit(rxHz: number, txHz: number, downMode?: string, upMode?: string, signal?: AbortSignal) {
+  get supportsLinkedDial() { return this.addressedSplit !== undefined; }
+
+  async confirmReceivingForHandoff() {
+    if (await this.isFt817()) return this.ft817IsReceiving();
+    return this.addressedRadioReceiving(/^FT-991A?$/i.test(await this.readModel()));
+  }
+
+  async linkedDialChange() {
+    const state = this.addressedSplit;
+    if (!state?.ready || this.lastFrequencyHz === undefined ||
+        !await this.addressedRadioReceiving(state.ft991)) return 0;
+    if (await this.readCurrentVfo() !== this.vfo) throw new Error("The receive VFO changed while following the radio dial.");
+    const dial = await this.readAddressedFrequency(this.vfo);
+    const difference = dial - this.lastFrequencyHz;
+    return Math.abs(difference) >= 5 ? difference : 0;
+  }
+
+  async tuneSplit(rxHz: number, txHz: number, downMode?: string, upMode?: string, signal?: AbortSignal, dialMoved = false) {
     const state = this.addressedSplit;
     if (!state) return this.tuneFt817Split(rxHz, txHz, signal);
     if (![rxHz, txHz].every((frequency) => Number.isSafeInteger(frequency) && frequency > 0)) {
@@ -600,7 +617,7 @@ export class HamlibReceiver {
       }
     }
     state.ready = true;
-    if (state.txHz !== txHz && performance.now() - (state.txUpdatedAt ?? 0) >= state.txIntervalMs) {
+    if (state.txHz !== txHz && (dialMoved || performance.now() - (state.txUpdatedAt ?? 0) >= state.txIntervalMs)) {
       if (!await write(`F ${state.txVfo} ${txHz}`)) return false;
       if (await this.readAddressedFrequency(state.txVfo) !== txHz) throw new Error("The radio did not confirm the updated uplink frequency.");
       state.txHz = txHz;

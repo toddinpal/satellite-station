@@ -90,6 +90,26 @@ bool FlutterWindow::OnCreate() {
         }
         result->Success();
       });
+  flutter::MethodChannel<> dde_channel(
+      flutter_controller_->engine()->messenger(), "satellite_station/dde",
+      &flutter::StandardMethodCodec::GetInstance());
+  dde_channel.SetMethodCallHandler(
+      [this](const flutter::MethodCall<>& call,
+             std::unique_ptr<flutter::MethodResult<>> result) {
+        if (call.method_name() == "stop") {
+          dde_.Stop();
+          result->Success();
+        } else if (call.method_name() == "publish") {
+          const auto* text = std::get_if<std::string>(call.arguments());
+          if (!text || text->size() > 512 || !dde_.Publish(*text)) {
+            result->Error("dde_unavailable", "The Windows DDE server is unavailable.");
+            return;
+          }
+          result->Success();
+        } else {
+          result->NotImplemented();
+        }
+      });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -105,6 +125,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  dde_.Stop();
   if (voice_) {
     voice_->Release();
     voice_ = nullptr;

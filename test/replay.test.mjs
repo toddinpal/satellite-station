@@ -198,7 +198,16 @@ test("FT-991 split verifies physical VFOs and restores the radio after manual or
     const afterSetup = seen.length;
     assert.equal(await radio.tuneSplit(435_640_115, 145_965_470, "USB", "LSB"), true);
     assert.ok(seen.slice(afterSetup).every((command) => !/\bSV;|^M /.test(command)));
+    assert.equal(await radio.confirmReceivingForHandoff(), true);
+    frequencies.VFOA += 1500;
+    assert.equal(await radio.linkedDialChange(), 1500);
+    assert.equal(await radio.tuneSplit(frequencies.VFOA, 145_963_970, "USB", "LSB", undefined, true), true);
+    assert.equal(frequencies.VFOB, 145_963_970);
     transmitting = true;
+    const beforeHandoff = seen.length;
+    assert.equal(await radio.confirmReceivingForHandoff(), false);
+    assert.equal(await radio.linkedDialChange(), 0);
+    assert.deepEqual(seen.slice(beforeHandoff), ["+\\send_raw ; TX;", "+\\send_raw ; TX;"]);
     const beforePtt = seen.length;
     assert.equal(await radio.tuneSplit(435_640_110, 145_965_472, "USB", "LSB"), false);
     assert.deepEqual(seen.slice(beforePtt), ["+\\send_raw ; TX;"]);

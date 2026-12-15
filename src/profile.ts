@@ -14,6 +14,16 @@ export interface TargetProfile {
   uplinkMode?: string;
   uplinkToneHz?: number;
   satnogsId?: string;
+  linearTuning?: LinearTuning;
+}
+
+export interface LinearTuning {
+  inverting: boolean;
+  followDial: boolean;
+  dialRangeHz: number;
+  uplinkCalibrationHz: number;
+  receiveConverterHz: number;
+  transmitConverterHz: number;
 }
 
 export interface TrackingProfile extends ObserverProfile, TargetProfile {
@@ -207,6 +217,7 @@ export async function readLiveProfile(path: string): Promise<LiveProfile> {
 }
 
 function radioTarget(target: Record<string, unknown>) {
+  const tuning = target.linearTuning === undefined ? undefined : record(target.linearTuning, "Linear tuning");
   return {
     name: text(target.name, "satellite name"),
     downlinkHz: target.downlinkHz === undefined ? undefined : numberInRange(target.downlinkHz, "downlinkHz", 1000, 100e9),
@@ -216,6 +227,14 @@ function radioTarget(target: Record<string, unknown>) {
     uplinkToneHz: target.uplinkToneHz == null ? undefined :
       numberInRange(target.uplinkToneHz, "Uplink CTCSS tone (Hz)", 67, 254.1),
     ...(typeof target.satnogsId === "string" ? { satnogsId: target.satnogsId } : {}),
+    ...(tuning && { linearTuning: {
+      inverting: tuning.inverting === true,
+      followDial: tuning.followDial === true,
+      dialRangeHz: numberInRange(tuning.dialRangeHz ?? 25_000, "Linked VFO travel (Hz)", 100, 250_000),
+      uplinkCalibrationHz: numberInRange(tuning.uplinkCalibrationHz ?? 0, "Uplink calibration (Hz)", -250_000, 250_000),
+      receiveConverterHz: numberInRange(tuning.receiveConverterHz ?? 0, "Receive converter offset (Hz)", -100e9, 100e9),
+      transmitConverterHz: numberInRange(tuning.transmitConverterHz ?? 0, "Transmit converter offset (Hz)", -100e9, 100e9),
+    } }),
   };
 }
 

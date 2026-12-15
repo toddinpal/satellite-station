@@ -83,6 +83,17 @@ If several services share a satellite, select the right **Operating preset** in 
 
 Live tracking announces acquisition and loss of signal at the configured elevation threshold through the device's speech output. The desktop app or phone running the pass speaks the satellite name. Joining a pass in progress only announces its end. Linux uses Speech Dispatcher when `spd-say` is installed.
 
+### Operator tools
+
+Open **Operator tools** from the desktop header or the phone's **Station** tab.
+
+- **Pass reports and ephemerides** generate a chronological schedule or a time-by-time table for the selected satellite. Enter a second Maidenhead grid for live look angles, distance, and shared visibility. Orbital phase is shown on the 0–256 MA scale. Nadir squint describes the geometry for an Earth-pointing spacecraft antenna. It requires that attitude to represent the actual antenna angle. Copy the complete table as CSV, or save the CSV and open a printable report on desktop.
+- **Satellite priorities** ranks saved satellites. Drag the highest priority to the top, save the order, then choose **Start priority tracking**. The app queues a rising pass as acquisition approaches. A higher-priority pass can take over once in range and the radio confirms receive. A failed or unsupported transmit-state readback defers the handoff until the current pass finishes.
+- **Point at the Sun** and **Point at the Moon** use the station engine and rotator. Check the corresponding ephemeris before starting. The rotator follows a rolling path checked against elevation, azimuth, and cable travel. Use **Stop pass** to end movement. Solar and lunar ephemerides use the station engine.
+- **Publish SatPC32-compatible DDE** enables read-only Windows telemetry for compatible logger and SDR clients. Connect using service `SatPC32`, topic `SatPcDdeConv`, and item `SatPcDdeItem`. The stream includes pointing, frequencies, modes, orbital phase, and range rate.
+
+In a saved transponder's editor, **Linear tuning and converter offsets** stores the tuning direction, uplink correction, and RF-minus-IF offsets. Enable **Follow the receive VFO dial** to move the paired uplink as you tune across a linear passband. Enter a dial range that fits the transponder. Use Split CAT with addressable VFO readback, or the direct FT-991A field connection. During a live split pass, **Uplink trim** lets you adjust the calibration. After the pass, use **Save uplink calibration to preset** in Operator tools.
+
 ### Check orbital data
 
 In **Station settings → Tracking → Keplerian sources**, enable AMSAT, CelesTrak, or both. **Add Keplerian source** accepts a named, direct HTTPS TLE or OMM JSON catalog. With several feeds enabled, the engine chooses the newest valid orbital epoch per satellite.
