@@ -43,6 +43,9 @@ class FieldStation(private val activity: MainActivity) {
     private var lastRadioStatus = emptyMap<String, Any>()
     private var controlDeviceSerial: String? = null
     @Volatile private var foreground = true
+    @Volatile private var windowFocused = false
+    @Volatile private var receiveRequested = false
+    @Volatile private var receiveStarting = false
     @Volatile private var voicePassDeadline = 0L
     @Volatile private var voiceProblem: String? = null
     private val press = AtomicReference<VoicePress?>()
@@ -79,7 +82,7 @@ class FieldStation(private val activity: MainActivity) {
                     val rig = checkNotNull(control) { "Connect the FT-991A over USB first." }
                     if (call.method == "tuneRadio") {
                         val remainingMs = call.argument<Int>("voiceWindowMs") ?: 0
-                        voicePassDeadline = if (foreground && remainingMs > 0)
+                        voicePassDeadline = if (foreground && windowFocused && remainingMs > 0)
                             SystemClock.elapsedRealtime() + remainingMs.coerceAtMost(4_000) else 0L
                         val target = FieldRadioTarget(
                             call.argument<Int>("rxHz")!!, call.argument<String>("mode"),
@@ -88,7 +91,7 @@ class FieldStation(private val activity: MainActivity) {
                             (call.argument<Int>("txIntervalSeconds") ?: 20).coerceIn(5, 120) * 1_000L,
                             call.argument<Boolean>("dialMoved") == true,
                         )
-                        if (press.get() == null && foreground) rig.tune(target) { foreground && press.get() == null }
+                        if (press.get() == null && canTrack()) rig.tune(target) { canTrack() && press.get() == null }
                     }
                     if (press.get() == null) lastRadioStatus = rig.status()
                     radioStatus()
@@ -126,7 +129,7 @@ class FieldStation(private val activity: MainActivity) {
                         when (call.method) {
                             "rotatorPosition" -> mount.position()
                             "pointRotator" -> {
-                                check(foreground) { "Keep Satellite Station in the foreground for automatic pointing." }
+                                check(canTrack()) { "Open Satellite Station to resume automatic pointing." }
                                 mount.point(call.argument<Int>("azimuth")!!, call.argument<Int>("elevation")!!)
                                 null
                             }
@@ -139,26 +142,58 @@ class FieldStation(private val activity: MainActivity) {
                 if (!allowed(Manifest.permission.RECORD_AUDIO)) {
                     activity.requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 52)
                     result.error("permission", "Allow audio capture, then tap Listen again.", null)
-                } else audioIo.execute { run(result) {
-                    check(press.get() == null) { "Release PTT before restarting receive audio." }
-                    audio.start(); true
-                } }
+                } else {
+                    receiveRequested = true
+                    receiveStarting = true
+                    activity.setStationWork(StationWork.USB_AUDIO, true) { serviceError ->
+                        if (serviceError != null && !foreground) {
+                            receiveRequested = false
+                            receiveStarting = false
+                            result.error("background_audio", serviceError.message, null)
+                        } else audioIo.execute {
+                            try {
+                                check(receiveRequested && (foreground || StationForegroundService.supports(StationWork.USB_AUDIO))) {
+                                    "Open Satellite Station to listen."
+                                }
+                                check(press.get() == null) { "Release PTT before restarting receive audio." }
+                                audio.start()
+                                result.success(true)
+                            } catch (error: Exception) {
+                                endReceive()
+                                result.error("field_station", error.message, null)
+                            } finally {
+                                receiveStarting = false
+                            }
+                        }
+                    }
+                }
             }
-            "stopAudio" -> audioIo.execute { run(result) { audio.stop(); false } }
-            "audioActive" -> result.success(audio.active)
+            "stopAudio" -> {
+                endReceive()
+                audioIo.execute { run(result) { audio.stop(); false } }
+            }
+            "audioActive" -> {
+                if (!audio.active && press.get() == null && receiveRequested && !receiveStarting) {
+                    // Check on the audio executor so a pending start is not mistaken for an ended stream.
+                    audioIo.execute {
+                        if (!audio.active && press.get() == null && !receiveStarting) endReceive()
+                        result.success(audio.active)
+                    }
+                } else result.success(audio.active)
+            }
             "close" -> close(result)
             else -> result.notImplemented()
         }
     }
 
     private fun radioStatus() = lastRadioStatus + mapOf(
-        "voiceReady" to (foreground && press.get() == null && voiceProblem == null &&
+        "voiceReady" to (foreground && windowFocused && press.get() == null && voiceProblem == null &&
             SystemClock.elapsedRealtime() < voicePassDeadline && lastRadioStatus["voiceReady"] == true),
         "phonePtt" to (control?.keyed == true),
         "voiceProblem" to voiceProblem,
     )
 
-    private fun mayTransmit(current: VoicePress): Boolean = foreground && press.get() === current &&
+    private fun mayTransmit(current: VoicePress): Boolean = foreground && windowFocused && press.get() === current &&
         current.lease.active && SystemClock.elapsedRealtime() < voicePassDeadline
 
     private fun startVoice(id: Int, result: MethodChannel.Result) {
@@ -211,7 +246,10 @@ class FieldStation(private val activity: MainActivity) {
                 audioIo.execute {
                     runCatching { current.audio?.close() }
                     press.compareAndSet(current, null)
-                    if (foreground && current.resumeRx && voiceProblem == null) runCatching { audio.start() }
+                    if (receiveRequested && current.resumeRx && voiceProblem == null &&
+                        (foreground || StationForegroundService.supports(StationWork.USB_AUDIO))) {
+                        runCatching { audio.start() }.onFailure { endReceive() }
+                    }
                 }
             }
         }
@@ -291,17 +329,44 @@ class FieldStation(private val activity: MainActivity) {
         }
     }
 
+    private fun canTrack() = foreground || StationForegroundService.supports(StationWork.TRACKING)
+
+    private fun endReceive() {
+        receiveRequested = false
+        receiveStarting = false
+        activity.setStationWork(StationWork.USB_AUDIO, false)
+    }
+
+    fun setWindowFocused(focused: Boolean) {
+        windowFocused = focused
+        if (!focused) {
+            voicePassDeadline = 0
+            press.get()?.let(::releaseVoice)
+        }
+    }
+
     fun onPause() {
         foreground = false
+        setWindowFocused(false)
+        if (!canTrack()) rotatorIo.execute { rotator?.stopIfMoving() }
+        if (!StationForegroundService.supports(StationWork.USB_AUDIO)) {
+            endReceive()
+            audioIo.execute { runCatching { audio.stop() } }
+        }
+    }
+
+    fun stopBackgroundWork() {
         voicePassDeadline = 0
         press.get()?.let(::releaseVoice)
         rotatorIo.execute { rotator?.stopIfMoving() }
+        endReceive()
         audioIo.execute { runCatching { audio.stop() } }
     }
 
     fun onResume() { foreground = true }
 
     fun close(result: MethodChannel.Result? = null) {
+        endReceive()
         voicePassDeadline = 0
         press.get()?.let(::releaseVoice)
         radioIo.execute {

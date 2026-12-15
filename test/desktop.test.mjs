@@ -423,7 +423,7 @@ test("desktop restores the cable offset after rotctld restarts with matching rea
     assert.ok(commands.length >= 6 && commands.every((command) => command === "+p"));
   });
 
-test("desktop previews upcoming satellites below the horizon", { timeout: 7500 }, async (t) => {
+test("desktop and phone can independently preview upcoming satellites below the horizon", { timeout: 7500 }, async (t) => {
   const bootstrap = `
     import { OrbitSource } from ${JSON.stringify(import.meta.resolve("../dist/orbits.js"))};
     import { readProfile } from ${JSON.stringify(import.meta.resolve("../dist/profile.js"))};
@@ -437,12 +437,13 @@ test("desktop previews upcoming satellites below the horizon", { timeout: 7500 }
       source: "AMSAT", epochMs: time, refreshAtMs: time + 60000 });
   `;
   const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(bootstrap)}`,
-    "dist/desktop.js", "profiles/station-example.json"], { stdio: ["pipe", "pipe", "pipe"] });
+    "dist/desktop.js", "profiles/station-example.json", "--gateway-engine"], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = once(child, "close");
   t.after(() => { if (child.exitCode === null) child.kill(); });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
   const next = async () => JSON.parse((await lines.next()).value);
   const ready = await next();
+  assert.equal(ready.viewOnlyBrowsing, true);
   assert.equal(ready.groups.find((group) => group.id === "fm").savedIds[0], 25544);
   child.stdin.write('{"command":"preview","noradId":25544,"requestId":4}\n');
   const first = await next();
@@ -460,11 +461,16 @@ test("desktop previews upcoming satellites below the horizon", { timeout: 7500 }
   assert.deepEqual(second.pass, first.pass);
   assert.ok(second.at > first.at);
   assert.equal(first.cat, undefined);
-  child.stdin.write('{"command":"preview","noradId":25544,"requestId":5,"presetId":"aprs-uhf"}\n');
+  child.stdin.write('{"command":"preview","noradId":25544,"requestId":5,"presetId":"aprs-uhf","gatewayOrigin":"phone","browseSession":"fixture-phone"}\n');
   const packet = await next();
   assert.equal(packet.requestId, 5);
+  assert.equal(packet.browseSession, "fixture-phone");
   assert.equal(packet.downlinkMode, "DATA-FM");
   assert.equal(packet.rxHz - packet.rxDopplerHz, 437825000);
+  child.stdin.write('{"command":"stopPhoneBrowsing"}\n');
+  const stillPreviewing = await next();
+  assert.equal(stillPreviewing.requestId, 4);
+  assert.equal(stillPreviewing.browseSession, undefined);
   child.stdin.write(JSON.stringify({ command: "previewPath", noradId: 25544, requestId: 6,
     startsAt: first.pass.aosAt, rig: "127.0.0.1:1", rotator: "127.0.0.1:1" }) + "\n");
   const path = await next();

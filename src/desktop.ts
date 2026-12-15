@@ -59,8 +59,8 @@ function selectGroup(value: unknown): GroupId {
   return selected.id;
 }
 
-function emitOrbitStatus(provider: string, timing?: CatalogTiming) {
-  emit({ type: "orbitStatus", provider,
+function emitOrbitStatus(provider: string, timing?: CatalogTiming, send = emit) {
+  send({ type: "orbitStatus", provider,
     downloadedAt: timing && iso(timing.downloadedAtMs),
     refreshAt: timing && iso(timing.refreshAtMs) });
 }
@@ -100,10 +100,15 @@ async function main() {
   let adjustCalibration: ((deltaHz: number) => void) | undefined;
   let checkPriorityHandoff: (() => Promise<boolean>) | undefined;
   let requestRemotePtt: ((lease: number, action: "start" | "keep" | "stop") => Promise<void>) | undefined;
-  let lookup: AbortController | undefined;
+  type BrowseRequests = { lookup?: AbortController; preview?: AbortController; path?: AbortController };
+  const desktopBrowse: BrowseRequests = {};
+  const phoneBrowse: BrowseRequests = {};
+  const cancelBrowsing = (browse: BrowseRequests) => {
+    browse.lookup?.abort();
+    browse.preview?.abort();
+    browse.path?.abort();
+  };
   let operatorReportRunning = false;
-  let preview: AbortController | undefined;
-  let pathPreview: AbortController | undefined;
   let kepsRefresh: AbortController | undefined;
   let rotatorMonitor: AbortController | undefined;
   let rotatorMonitorOptions: Message | undefined;
@@ -125,7 +130,7 @@ async function main() {
   let monitorAddress: unknown;
   let closing = false;
 
-  function orbitSource(value: unknown, group: GroupId) {
+  function orbitSource(value: unknown, group: GroupId, send = emit) {
     const selection = value === undefined ? orbitPreferences.orbitSources : Array.isArray(value) ? value : [value];
     if (!selection.length || selection.length > 18) throw new Error("Select at least one configured Keplerian source.");
     const providers = [...new Set(selection)].map((id) => {
@@ -138,17 +143,17 @@ async function main() {
     const noaa = group === "noaa";
     if (noaa && providers.length === 1 && providers[0] === "amsat") {
       return new OrbitSource(directory, undefined, "celestrak", undefined, "noaa",
-        (timing) => emitOrbitStatus("SatNOGS", timing));
+        (timing) => emitOrbitStatus("SatNOGS", timing, send));
     }
     const sources = providers.map((provider) => new OrbitSource(directory, undefined, provider));
     const groupCatalog = noaa ? new OrbitSource(directory, undefined, "celestrak", undefined, "noaa") : undefined;
     if (groupCatalog) sources.unshift(groupCatalog);
     if (sources.length === 1) {
       const source = new OrbitSource(directory, undefined, providers[0], undefined, undefined,
-        (timing) => emitOrbitStatus(source.catalogProvider, timing));
+        (timing) => emitOrbitStatus(source.catalogProvider, timing, send));
       return source;
     }
-    const merged = new MergedOrbitSource(sources, (timing) => emitOrbitStatus(merged.catalogProvider, timing), groupCatalog);
+    const merged = new MergedOrbitSource(sources, (timing) => emitOrbitStatus(merged.catalogProvider, timing, send), groupCatalog);
     return merged;
   }
 
@@ -515,10 +520,10 @@ async function main() {
     return preset;
   }
 
-  async function previewPosition(options: Message, signal: AbortSignal) {
+  async function previewPosition(options: Message, signal: AbortSignal, send: typeof emit) {
     const noradId = parseNoradId(options.noradId);
     const target = savedTarget(noradId, options.presetId);
-    const source = orbitSource(options.source, selectGroup(options.group));
+    const source = orbitSource(options.source, selectGroup(options.group), send);
     const minimumElevation = trackingElevation(options.minimumElevation, options.useRotator === true);
     const notBefore = options.startsAt === undefined ? undefined : parseUtc(String(options.startsAt));
     for (;;) {
@@ -541,7 +546,7 @@ async function main() {
             predictAt = now + 60_000;
           }
         }
-        emit({ type: "preview", requestId: options.requestId, at: iso(now), ...sample,
+        send({ type: "preview", requestId: options.requestId, at: iso(now), ...sample,
           groundTrack: groundTrack(profile.orbit, now), ...mapAstronomy(now),
           pass: times, elements: elementReadout(elements),
           rxDopplerHz: sample.rxHz === undefined || target?.downlinkHz === undefined ? undefined : sample.rxHz - target.downlinkHz });
@@ -552,6 +557,7 @@ async function main() {
 
   async function live(options: Message, signal: AbortSignal) {
     const desktopPass = desktopApp && options.gatewayOrigin !== "phone";
+    const browse = options.gatewayOrigin === "phone" ? phoneBrowse : desktopBrowse;
     const body = options.body === "Sun" || options.body === "Moon" ? options.body : undefined;
     const noradId = body ? undefined : parseNoradId(options.noradId);
     const rigAddress = body ? undefined : endpoint(options.rig, "Radio");
@@ -1046,7 +1052,7 @@ async function main() {
           knownLos = !pass.endsAtSearchLimit;
           if (!pass.startsInProgress) emit({ type: "passBoundary", boundary: "aos" });
           orbit = profile.orbit;
-          preview?.abort();
+          browse.preview?.abort();
           const [, mountResult] = await Promise.allSettled([
             startRadio(),
             mountAddress ? beginMount(pass, profile) : undefined,
@@ -1113,11 +1119,20 @@ async function main() {
     let group: GroupId | undefined;
     let requestId: unknown;
     let brokerRequest: unknown;
+    let sendBrowse = emit;
     try {
       const options = JSON.parse(line) as Message;
       brokerRequest = options.brokerRequest;
       operation = options.command;
       if (closing) return;
+      const browse = options.gatewayOrigin === "phone" ? phoneBrowse : desktopBrowse;
+      if (gatewayEngine && typeof options.browseSession === "string") {
+        sendBrowse = (event) => emit({ ...event, browseSession: options.browseSession });
+      }
+      if (gatewayEngine && operation === "stopPhoneBrowsing") {
+        cancelBrowsing(phoneBrowse);
+        return;
+      }
       if (operation === "remotePtt" && gatewayEngine) {
         const lease = options.lease;
         const action = options.action;
@@ -1205,10 +1220,10 @@ async function main() {
       }
       if (operation === "orbitStatus" || operation === "refreshKeps") {
         requestId = options.requestId;
-        const source = orbitSource(options.source, selectGroup(options.group));
+        const source = orbitSource(options.source, selectGroup(options.group), sendBrowse);
         const provider = source.catalogProvider;
         if (operation === "orbitStatus") {
-          emitOrbitStatus(provider, await source.catalogTiming());
+          emitOrbitStatus(provider, await source.catalogTiming(), sendBrowse);
           return;
         }
         const result = { type: "kepsRefresh", provider, requestId: options.requestId };
@@ -1285,8 +1300,8 @@ async function main() {
           const updated = await storeSettings(operation === "saveObserver" ? { observer: options.observer } : options.settings);
           const rotatorChanged = JSON.stringify(station.rotator) !== JSON.stringify(updated.profile.rotator) ||
             (monitorAddress !== undefined && monitorAddress !== updated.settings.preferences.rotatorAddress);
-          lookup?.abort();
-          preview?.abort();
+          cancelBrowsing(desktopBrowse);
+          cancelBrowsing(phoneBrowse);
           if (rotatorChanged) {
             rotatorMonitor?.abort();
             mountGeneration += 1;
@@ -1360,15 +1375,15 @@ async function main() {
         return;
       }
       if (operation === "visible" || operation === "upcoming") {
-        lookup?.abort();
+        browse.lookup?.abort();
         const controller = new AbortController();
-        lookup = controller;
+        browse.lookup = controller;
         try {
           const selectedGroup = selectGroup(options.group);
           group = selectedGroup;
           requestId = options.requestId;
           const minimum = trackingElevation(options.minimumElevation, options.useRotator === true);
-          const records = await orbitSource(options.source, group).catalog(controller.signal, true);
+          const records = await orbitSource(options.source, group, sendBrowse).catalog(controller.signal, true);
           if (controller.signal.aborted) return;
           const time = Date.now();
           const members = catalogTargets(records).filter((entry) =>
@@ -1386,22 +1401,22 @@ async function main() {
           try {
             const [result] = await once(worker, "message", { signal: controller.signal });
             controller.signal.throwIfAborted();
-            emit({ ...result, type: operation, group, requestId });
+            sendBrowse({ ...result, type: operation, group, requestId });
           } finally {
             await worker.terminate();
           }
         } catch (error) {
           if (!controller.signal.aborted) throw error;
         } finally {
-          if (lookup === controller) lookup = undefined;
+          if (browse.lookup === controller) browse.lookup = undefined;
         }
       } else if (operation === "previewPath") {
-        pathPreview?.abort();
+        browse.path?.abort();
         const controller = new AbortController();
-        pathPreview = controller;
+        browse.path = controller;
         try {
           const noradId = parseNoradId(options.noradId);
-          const source = orbitSource(options.source, selectGroup(options.group));
+          const source = orbitSource(options.source, selectGroup(options.group), sendBrowse);
           const elements = await source.satellite(noradId, controller.signal);
           controller.signal.throwIfAborted();
           const profile = { observer: station.observer, name: elements.name, orbit: elements.orbit };
@@ -1416,29 +1431,29 @@ async function main() {
             const { azimuthDeg, elevationDeg, satelliteLatitudeDeg, satelliteLongitudeDeg } = trackAt(profile, at);
             return [azimuthDeg, elevationDeg, satelliteLatitudeDeg, satelliteLongitudeDeg];
           });
-          emit({ type: "previewPath", requestId: options.requestId, pass: times, points });
+          sendBrowse({ type: "previewPath", requestId: options.requestId, pass: times, points });
         } catch (error) {
           if (!controller.signal.aborted) {
-            emit({ type: "previewPath", requestId: options.requestId, message: errorText(error) });
+            sendBrowse({ type: "previewPath", requestId: options.requestId, message: errorText(error) });
           }
         } finally {
-          if (pathPreview === controller) pathPreview = undefined;
+          if (browse.path === controller) browse.path = undefined;
         }
       } else if (operation === "preview") {
-        preview?.abort();
+        browse.preview?.abort();
         const controller = new AbortController();
-        preview = controller;
+        browse.preview = controller;
         try {
-          await previewPosition(options, controller.signal);
+          await previewPosition(options, controller.signal, sendBrowse);
         } catch (error) {
           if (!controller.signal.aborted) {
-            emit({ type: "previewError", requestId: options.requestId, message: errorText(error) });
+            sendBrowse({ type: "previewError", requestId: options.requestId, message: errorText(error) });
           }
         } finally {
-          if (preview === controller) preview = undefined;
+          if (browse.preview === controller) browse.preview = undefined;
         }
       } else if (operation === "stopPreview") {
-        preview?.abort();
+        browse.preview?.abort();
       } else if (operation === "monitorAmsatStatus") {
         if (amsatStarted) return;
         amsatStarted = true;
@@ -1524,13 +1539,13 @@ async function main() {
         if (savingSettings || homing || daemonJobs.size) throw new Error("Wait for the current station operation to finish.");
         if (session) throw new Error("A pass is already running.");
         pendingHome = undefined;
-        lookup?.abort();
+        browse.lookup?.abort();
         const controller = new AbortController();
         session = controller;
         radioReadback?.abort();
         try {
           if (operation === "replay") {
-            preview?.abort();
+            browse.preview?.abort();
             await replay(controller.signal);
           }
           else await live(options, controller.signal);
@@ -1544,7 +1559,7 @@ async function main() {
         throw new Error("Unknown desktop command.");
       }
     } catch (error) {
-      emit({ type: "error", operation, group, requestId, message: errorText(error) });
+      sendBrowse({ type: "error", operation, group, requestId, message: errorText(error) });
     } finally {
       if (gatewayEngine && typeof brokerRequest === "number") emit({ type: "commandComplete", brokerRequest });
     }
@@ -1559,9 +1574,8 @@ async function main() {
         process.stderr.write(`Could not save the cable position: ${errorText(error)}\n`);
       });
     }
-    lookup?.abort();
-    preview?.abort();
-    pathPreview?.abort();
+    cancelBrowsing(desktopBrowse);
+    cancelBrowsing(phoneBrowse);
     kepsRefresh?.abort();
     rotatorMonitor?.abort();
     rigMonitor?.abort();
@@ -1578,6 +1592,7 @@ async function main() {
   emit({
     type: "ready",
     catalogSync: gatewayEngine,
+    viewOnlyBrowsing: gatewayEngine,
     canRestartHamlib: process.platform === "win32",
     cableWrap: cable?.snapshot(),
     location: initial.location,

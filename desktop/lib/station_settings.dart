@@ -5,9 +5,12 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import 'bridge.dart';
 import 'keplerian_sources.dart';
+import 'observer_geometry.dart';
+import 'software_updates.dart';
 
 Future<Position> _readDeviceLocation() async {
   if (!await Geolocator.isLocationServiceEnabled()) {
@@ -47,6 +50,7 @@ class StationSettingsDialog extends StatefulWidget {
     this.remoteObserver = false,
     this.standalone = false,
     this.canRestartHamlib = false,
+    this.packageInfo,
   });
 
   final StationMessage current;
@@ -57,6 +61,7 @@ class StationSettingsDialog extends StatefulWidget {
   final bool remoteObserver;
   final bool standalone;
   final bool canRestartHamlib;
+  final PackageInfo? packageInfo;
 
   @override
   State<StationSettingsDialog> createState() => _StationSettingsDialogState();
@@ -302,11 +307,18 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
       if (_wrap.isNotEmpty) _rotator['cableWrap'] = _wrap;
     }
     if (!_gridEntry) _observer.remove('grid');
+    final previousObserver = _copy(widget.current, 'observer');
+    if (_observer['secondGrid'] case final String grid) {
+      if (grid.isEmpty && !previousObserver.containsKey('secondGrid')) {
+        _observer.remove('secondGrid');
+      } else {
+        _observer['secondGrid'] = grid.toUpperCase();
+      }
+    }
     final sendObserver =
         !widget.remote ||
         widget.standalone ||
-        (widget.remoteObserver &&
-            !mapEquals(_observer, _copy(widget.current, 'observer')));
+        (widget.remoteObserver && !mapEquals(_observer, previousObserver));
     Navigator.pop(context, <String, dynamic>{
       'preferences': _preferences,
       if (sendObserver && _observer.isNotEmpty) 'observer': _observer,
@@ -590,30 +602,29 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
         height: 360,
         child: Column(
           children: [
-            if (!remote || widget.remoteObserver)
-              SingleChildScrollView(
-                scrollDirection: Axis.horizontal,
-                child: Row(
-                  children: [
-                    for (final (index, title) in [
-                      'Tracking',
-                      'Observer',
-                      if (!remote) ...['Hamlib', 'Rotator'],
-                    ].indexed)
-                      Padding(
-                        padding: const EdgeInsets.only(right: 5),
-                        child: ChoiceChip(
-                          visualDensity: VisualDensity.compact,
-                          materialTapTargetSize:
-                              MaterialTapTargetSize.shrinkWrap,
-                          label: Text(title),
-                          selected: _section == index,
-                          onSelected: (_) => setState(() => _section = index),
-                        ),
+            SingleChildScrollView(
+              scrollDirection: Axis.horizontal,
+              child: Row(
+                children: [
+                  for (final (index, title) in [
+                    'Tracking',
+                    if (!remote || widget.remoteObserver) 'Observer',
+                    if (!remote) ...['Hamlib', 'Rotator'],
+                    'Updates',
+                  ].indexed)
+                    Padding(
+                      padding: const EdgeInsets.only(right: 5),
+                      child: ChoiceChip(
+                        visualDensity: VisualDensity.compact,
+                        materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        label: Text(title),
+                        selected: _section == index,
+                        onSelected: (_) => setState(() => _section = index),
                       ),
-                  ],
-                ),
+                    ),
+                ],
               ),
+            ),
             Expanded(
               child: IndexedStack(
                 index: _section,
@@ -819,6 +830,18 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                         unit: 'm',
                         fieldKey: ValueKey(('heightM', _locationRevision)),
                       ),
+                      const Divider(),
+                      _text(
+                        _observer,
+                        'secondGrid',
+                        'Second observer grid (optional)',
+                        '',
+                        helper: 'Used for shared visibility and look angles',
+                        validate: (value) =>
+                            value.isEmpty || gridCenter(value) != null
+                            ? null
+                            : 'Enter a 4-, 6-, or 8-character Maidenhead grid.',
+                      ),
                     ]),
                   if (!remote) ...[
                     _panel(2, [
@@ -925,6 +948,7 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                       ],
                     ]),
                   ],
+                  SoftwareUpdates(installed: widget.packageInfo),
                 ],
               ),
             ),

@@ -28,8 +28,9 @@ class HoldToTalk extends StatefulWidget {
 }
 
 class _VoicePress {
-  _VoicePress(this.id, this.client);
+  _VoicePress(this.session, this.id, this.client);
 
+  final String session;
   final int id;
   final HttpClient client;
   bool held = true;
@@ -59,8 +60,10 @@ class _HoldToTalkState extends State<HoldToTalk> {
   }
 
   void _begin() {
-    if (_press != null || !widget.enabled || !widget.station.connected) return;
+    final session = widget.station.session;
+    if (_press != null || !widget.enabled || session == null) return;
     final press = _VoicePress(
+      session,
       widget.station.nextVoicePress(),
       widget.station.pairing.openClient(),
     );
@@ -92,7 +95,12 @@ class _HoldToTalkState extends State<HoldToTalk> {
           );
         }
         press.sentAudio = true;
-        await widget.station.voiceFrame(press.client, press.id, frame);
+        await widget.station.voiceFrame(
+          press.client,
+          press.session,
+          press.id,
+          frame,
+        );
         if (mounted && press.held && !_keyed) {
           setState(() => _keyed = true);
         }
@@ -116,10 +124,15 @@ class _HoldToTalkState extends State<HoldToTalk> {
   Future<void> _stop(_VoicePress press) async {
     press.client.close(force: true);
     if (mounted && !_disposing && _keyed) setState(() => _keyed = false);
-    if (press.sentAudio) {
+    if (press.sentAudio && widget.station.session == press.session) {
       final releaseClient = widget.station.pairing.openClient();
       try {
-        await widget.station.voiceFrame(releaseClient, press.id, null);
+        await widget.station.voiceFrame(
+          releaseClient,
+          press.session,
+          press.id,
+          null,
+        );
       } on Object catch (error) {
         if (mounted)
           setState(() => _error = 'PTT release was not confirmed. $error');
@@ -134,7 +147,10 @@ class _HoldToTalkState extends State<HoldToTalk> {
       } on Object catch (_) {
         // A microphone failure leaves the radio unkeyed through the gateway.
       }
-      if (mounted) widget.resumeListening(resume);
+      if (mounted)
+        widget.resumeListening(
+          resume && widget.station.session == press.session,
+        );
     }
     if (mounted) setState(() => _press = null);
   }

@@ -1,6 +1,6 @@
 {
   "name": "satellite-pass-cli",
-  "version": "0.3.14",
+  "version": "0.3.18",
   "private": true,
   "license": "MIT",
   "type": "module",

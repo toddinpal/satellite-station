@@ -41,6 +41,10 @@ In **Station settings → Observer**, enter decimal-degree coordinates or a 4-, 
 
 Select **Use device location** to fill latitude and longitude from the current device. The coordinate form shows the six-character Maidenhead grid as you enter coordinates or use the device location. Choose **Apply** to save the coordinates. Station height stays as entered. On Android, take control of the idle shared station and open **Station → Station settings → Observer**. Use the phone’s location when it is at the antenna. Applying updates the station computer’s saved observer location and both apps use it for pass predictions.
 
+The desktop window title shows the installed software version. Open **Station settings → Updates** to see the version and build number, check GitHub for the latest published release, or open its download link. After a successful check, the link opens the matching platform package when available.
+
+On Android, tap **Updates** on the pairing screen or in the **Station** tab to see the installed version and check for the latest published APK. Open the downloaded APK to install the update.
+
 ### Connect Hamlib
 
 1. Connect each device and note its serial port and baud rate. For Bluetooth serial rotators, use the outgoing port Windows assigns to the controller.
@@ -59,7 +63,7 @@ When connected, select the model link in the **Radio** or **Antenna rotator** pa
 ### Choose a satellite and preset
 
 - **Saved** lists the presets in your station profile. **Visible now** lists satellites above your elevation threshold. In that tab, click a marker on the sky plot to select it.
-- **Upcoming AOS** lists predicted acquisition times. Compare the countdown, maximum elevation, and duration. Click a row to preview that satellite's current position and Doppler estimates.
+- **Upcoming AOS** lists predicted acquisition times. Turn on **Show visible satellites** to see active passes above the future passes. Visible rows show a yellow LOS countdown. Click a row to preview that satellite's current position and Doppler estimates.
 - Use **Satellite group** to narrow the list. The heard filter uses **Last heard in the last N hours**. AMSAT reports are community observations. A pass prediction describes visibility, and recent reports help you choose a service to try.
 - Hover over a satellite on desktop or press and hold on Android to read its AMSAT comment when available. **Open on AMSAT** opens the linked page.
 
@@ -87,7 +91,7 @@ Live tracking announces acquisition and loss of signal at the configured elevati
 
 Open **Operator tools** from the desktop header or the phone's **Station** tab.
 
-- **Pass reports and ephemerides** generate a chronological schedule or a time-by-time table for the selected satellite. Enter a second Maidenhead grid for live look angles, distance, and shared visibility. Orbital phase is shown on the 0–256 MA scale. Nadir squint describes the geometry for an Earth-pointing spacecraft antenna. It requires that attitude to represent the actual antenna angle. Copy the complete table as CSV, or save the CSV and open a printable report on desktop.
+- **Pass reports and ephemerides** generate a chronological schedule or a time-by-time table for the selected satellite. Save an optional **Second observer grid** in **Station settings → Observer** to include its live look angles, distance, and shared visibility in future reports. Orbital phase is shown on the 0–256 MA scale. Nadir squint describes the geometry for an Earth-pointing spacecraft antenna. It requires that attitude to represent the actual antenna angle. Copy the complete table as CSV, or save the CSV and open a printable report on desktop.
 - **Satellite priorities** ranks saved satellites. Drag the highest priority to the top, save the order, then choose **Start priority tracking**. The app queues a rising pass as acquisition approaches. A higher-priority pass can take over once in range and the radio confirms receive. A failed or unsupported transmit-state readback defers the handoff until the current pass finishes.
 - **Point at the Sun** and **Point at the Moon** use the station engine and rotator. Check the corresponding ephemeris before starting. The rotator follows a rolling path checked against elevation, azimuth, and cable travel. Use **Stop pass** to end movement. Solar and lunar ephemerides use the station engine.
 - **Publish SatPC32-compatible DDE** enables read-only Windows telemetry for compatible logger and SDR clients. Connect using service `SatPC32`, topic `SatPcDdeConv`, and item `SatPcDdeItem`. The stream includes pointing, frequencies, modes, orbital phase, and range rate.

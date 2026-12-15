@@ -7,6 +7,7 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.speech.tts.TextToSpeech
@@ -28,10 +29,32 @@ class MainActivity : FlutterActivity() {
     private var passVoice: TextToSpeech? = null
     private var passVoiceStatus: Int? = null
     private val pendingAnnouncements = mutableListOf<String>()
+    private var backgroundChannel: MethodChannel? = null
+    private var notificationPermissionRequested = false
+    @Volatile private var visibleForPtt = false
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         val main = Handler(Looper.getMainLooper())
+        backgroundChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/background")
+        backgroundChannel?.setMethodCallHandler { call, result ->
+            val role = when (call.method) {
+                "tracking" -> StationWork.TRACKING
+                "receiveAudio" -> StationWork.REMOTE_AUDIO
+                else -> null
+            }
+            if (role == null) result.notImplemented()
+            else setStationWork(role, call.arguments == true) { error ->
+                if (error == null) result.success(null)
+                else result.error("background_station", error.message, null)
+            }
+        }
+        StationForegroundService.onStopRequested = {
+            recording.execute { stopMicrophone() }
+            playback.execute { stopAudio() }
+            fieldStation.stopBackgroundWork()
+            backgroundChannel?.invokeMethod("stop", null)
+        }
         passVoiceStatus = null
         val voice = TextToSpeech(applicationContext) { status ->
             main.post {
@@ -78,6 +101,7 @@ class MainActivity : FlutterActivity() {
                     try {
                         when (call.method) {
                             "start" -> {
+                                check(visibleForPtt) { "Open Satellite Station to transmit." }
                                 check(checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
                                     "Allow the microphone to use PTT."
                                 }
@@ -96,6 +120,7 @@ class MainActivity : FlutterActivity() {
                                 result.success(null)
                             }
                             "read" -> {
+                                check(visibleForPtt) { "PTT was released." }
                                 val input = checkNotNull(microphone) { "PTT microphone is closed." }
                                 val samples = ShortArray(sampleRate / 10)
                                 var copied = 0
@@ -222,6 +247,27 @@ class MainActivity : FlutterActivity() {
         voice.speak(message, TextToSpeech.QUEUE_ADD, null, message)
     }
 
+    internal fun setStationWork(role: StationWork, enabled: Boolean, done: (Exception?) -> Unit = {}) {
+        runOnUiThread {
+            StationForegroundService.set(this, role, enabled) { error ->
+                done(error)
+                if (error == null && enabled && visibleForPtt && Build.VERSION.SDK_INT >= 33 &&
+                    !notificationPermissionRequested &&
+                    checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    notificationPermissionRequested = true
+                    requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 53)
+                }
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        visibleForPtt = hasFocus
+        fieldStation.setWindowFocused(hasFocus)
+        if (!hasFocus) recording.execute { stopMicrophone() }
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/announcements")
             .setMethodCallHandler(null)
@@ -235,11 +281,17 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler(null)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/receive_audio")
             .setMethodCallHandler(null)
+        backgroundChannel?.setMethodCallHandler(null)
+        backgroundChannel = null
+        StationForegroundService.onStopRequested = null
+        StationForegroundService.clear()
         playback.execute { stopAudio() }
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
     override fun onPause() {
+        visibleForPtt = false
+        recording.execute { stopMicrophone() }
         fieldStation.onPause()
         super.onPause()
     }
@@ -253,5 +305,6 @@ class MainActivity : FlutterActivity() {
         fieldStation.destroy()
         super.onDestroy()
         playback.shutdown()
+        recording.shutdown()
     }
 }

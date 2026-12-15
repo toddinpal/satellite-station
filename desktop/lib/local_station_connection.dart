@@ -10,6 +10,7 @@ import 'bridge.dart';
 import 'field_catalog.dart';
 import 'field_hardware.dart';
 import 'local_orbits.dart';
+import 'local_amsat_status.dart';
 import 'observer_geometry.dart';
 
 const _groups = {
@@ -49,6 +50,7 @@ class LocalStationConnection implements StationConnection {
     FieldCatalog? catalog,
     this.now = _utcNow,
     this.download,
+    this.fetchSatelliteStatus = false,
   }) : catalog = catalog ?? FieldCatalog(directory: testDirectory),
        _ownsCatalog = catalog == null;
 
@@ -61,6 +63,8 @@ class LocalStationConnection implements StationConnection {
   bool _checkingHandoff = false;
   final DateTime Function() now;
   final Future<String> Function(Uri)? download;
+  final bool fetchSatelliteStatus;
+  LocalAmsatStatus? _satelliteStatus;
   final _events = StreamController<StationMessage>.broadcast();
   static DateTime _utcNow() => DateTime.now().toUtc();
   late final File _profile;
@@ -116,6 +120,7 @@ class LocalStationConnection implements StationConnection {
     try {
       await catalog.open();
       final directory = await catalog.directory;
+      if (fetchSatelliteStatus) _satelliteStatus = LocalAmsatStatus(directory);
       _profile = File.fromUri(directory.uri.resolve('station.json'));
       _cache = download == null
           ? LocalOrbitCache(directory, now: now)
@@ -307,18 +312,32 @@ class LocalStationConnection implements StationConnection {
       current;
 
   StationMessage _observerCoordinates(StationMessage value) {
+    final observer = {...?_observer, ...value}..remove('grid');
+    if (value.containsKey('secondGrid')) {
+      final grid = value['secondGrid'];
+      if (grid is! String ||
+          (grid.trim().isNotEmpty && gridCenter(grid) == null)) {
+        throw StateError('Enter a valid second observer Maidenhead grid.');
+      }
+      if (grid.trim().isEmpty) {
+        observer.remove('secondGrid');
+      } else {
+        observer['secondGrid'] = grid.trim().toUpperCase();
+      }
+    }
     if (value['grid'] case final String locator) {
       final center = gridCenter(locator);
       if (center == null) {
         throw StateError('Enter a valid Maidenhead locator.');
       }
       return {
+        ...observer,
         'latitudeDeg': center.latitude,
         'longitudeDeg': center.longitude,
-        'heightM': value['heightM'] ?? 0,
+        'heightM': observer['heightM'] ?? 0,
       };
     }
-    return value;
+    return observer;
   }
 
   @override
@@ -330,6 +349,8 @@ class LocalStationConnection implements StationConnection {
     final requestId = request['requestId'];
     try {
       switch (operation) {
+        case 'monitorAmsatStatus':
+          unawaited(_satelliteStatus?.start(_emit));
         case 'saveStationSettings':
           final changes = request['settings'] as StationMessage;
           if (changes['observer'] case final StationMessage observer) {
@@ -895,6 +916,7 @@ class LocalStationConnection implements StationConnection {
     _closed = true;
     _preview?.cancel();
     _live?.cancel();
+    _satelliteStatus?.close();
     await _catalogChanges?.cancel();
     if (_ownsCatalog) catalog.dispose();
     await hardware.close();

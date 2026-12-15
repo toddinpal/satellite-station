@@ -25,6 +25,8 @@ test("mobile commands cannot key the radio or select other devices", () => {
   });
   assert.deepEqual(stationCommand({ command: "live", rig: "192.0.2.1:4532" }), { command: "live" });
   assert.throws(() => stationCommand({ command: "saveObserver", latitudeDeg: 39.8 }), /observer coordinates/);
+  assert.deepEqual(stationCommand({ command: "saveObserver", secondGrid: "FN31PR" }),
+    { command: "saveObserver", observer: { secondGrid: "FN31PR" } });
   assert.deepEqual(stationCommand({ command: "saveObserver", latitudeDeg: 39.8, longitudeDeg: -105.2,
     preferences: { radioAddress: "192.0.2.1:4532" }, catPtt: true, observer: { heightM: 7000 } }),
   { command: "saveObserver", observer: { latitudeDeg: 39.8, longitudeDeg: -105.2 } });
@@ -172,7 +174,8 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
     await rm(folder, { recursive: true, force: true });
   });
   await once(server, "listening");
-  emit({ type: "ready", catalogSync: true, settings: { preferences: { radioAddress: "127.0.0.1:4536" } } });
+  emit({ type: "ready", catalogSync: true, viewOnlyBrowsing: true,
+    settings: { preferences: { radioAddress: "127.0.0.1:4536" } } });
   const ca = await readFile(certFile);
   const address = { host: "127.0.0.1", port: server.address().port, ca, agent: false };
   function call(side, path, message, session) {
@@ -212,18 +215,38 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
   let phoneEvents = stream(phone);
   const requestControl = (action, passId) => call("phone", "/station/control", { action, passId }, phone.headers["x-station-session"]);
   const phoneCommand = (command) => call("phone", "/station/command", command, phone.headers["x-station-session"]);
-  const observer = { latitudeDeg: 39.8, longitudeDeg: -105.2, heightM: 1600 };
+  const observer = { latitudeDeg: 39.8, longitudeDeg: -105.2, heightM: 1600, secondGrid: "FN31PR" };
   const saveObserver = () => phoneCommand({ command: "saveObserver", ...observer });
   const target = { noradId: 900001, name: "Test satellite", downlinkHz: 436000000, downlinkMode: "USB" };
   const addSatellite = () => phoneCommand({ command: "addSatellite", target });
   await phoneEvents(isControl(false));
-  assert.equal((await phoneEvents((event) => event.type === "ready")).settings, undefined);
+  const phoneReady = await phoneEvents((event) => event.type === "ready");
+  assert.equal(phoneReady.settings, undefined);
+  assert.equal(phoneReady.viewOnlyBrowsing, true);
   assert.equal(await status(phoneCommand({ command: "live" })), 409);
   assert.equal(await status(saveObserver()), 409);
   assert.equal(await status(addSatellite()), 409);
 
   assert.equal(await status(dc({ command: "live", noradId: 25544 })), 204);
   const first = (await phoneEvents(passState)).pass;
+  const browseSession = phone.headers["x-station-session"];
+  for (const command of ["preview", "previewPath", "visible", "upcoming"]) {
+    const requestId = 7;
+    assert.equal(await status(phoneCommand({
+      command, requestId, noradId: 25544, group: "all", rig: true, browseSession: "forged",
+    })), 204);
+    const forwarded = commands.at(-1);
+    assert.equal(forwarded.command, command);
+    assert.equal(forwarded.browseSession, browseSession);
+    assert.equal(forwarded.rig, undefined);
+    emit({ type: command, requestId: -1, browseSession: "old-session" });
+    emit({ type: command, requestId, browseSession });
+    assert.deepEqual(await phoneEvents((event) => event.type === command),
+      { type: command, requestId });
+  }
+  const desktopPreview = { type: "preview", requestId: 8 };
+  emit(desktopPreview);
+  assert.deepEqual(await desktopEvents((event) => event.type === "preview"), desktopPreview);
   assert.equal(await status(call("unknown", "/station/catalog", { changes: [] })), 401);
   assert.equal(await status(call("phone", "/station/catalog", { changes: [] })), 200);
   const sync = commands.find((command) => command.command === "catalogSync");

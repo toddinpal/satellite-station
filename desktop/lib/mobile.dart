@@ -4,16 +4,18 @@ import 'dart:io';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import 'bridge.dart' show StationMessage;
 import 'catalog_sync_panel.dart';
 import 'field_catalog.dart';
 import 'field_hardware.dart';
 import 'local_station_connection.dart';
-import 'main.dart' show StationApp, stationAppName;
+import 'main.dart' show StationApp, stationAppName, stationBackgroundChannel;
 import 'hold_to_talk.dart';
 import 'mobile_connection.dart';
 import 'ptt_button.dart';
+import 'software_updates.dart';
 import 'station_theme.dart';
 
 void main() {
@@ -32,6 +34,7 @@ class _MobileStationState extends State<MobileStation> {
   static const _store = MethodChannel('satellite_station/pairing');
   final _pairingCode = TextEditingController();
   final _catalog = FieldCatalog();
+  late final _package = PackageInfo.fromPlatform();
   late final AppLifecycleListener _catalogLifecycle;
   MobileStationConnection? _station;
   LocalStationConnection? _local;
@@ -42,6 +45,11 @@ class _MobileStationState extends State<MobileStation> {
   @override
   void initState() {
     super.initState();
+    stationBackgroundChannel.setMethodCallHandler((call) async {
+      if (call.method != 'stop' || !mounted) return;
+      if (_station != null) _disconnect();
+      if (_local != null) await _closeLocal();
+    });
     _catalogLifecycle = AppLifecycleListener(
       onResume: () => unawaited(_catalog.sync()),
     );
@@ -138,9 +146,15 @@ class _MobileStationState extends State<MobileStation> {
       () => _local = LocalStationConnection(
         hardware: FieldHardware(),
         catalog: _catalog,
+        fetchSatelliteStatus: true,
       ),
     );
     unawaited(_catalog.sync());
+  }
+
+  void _switchToLocal() {
+    _disconnect();
+    _openLocal();
   }
 
   Future<void> _closeLocal() async {
@@ -155,6 +169,7 @@ class _MobileStationState extends State<MobileStation> {
 
   @override
   void dispose() {
+    stationBackgroundChannel.setMethodCallHandler(null);
     _catalogLifecycle.dispose();
     _pairingCode.dispose();
     unawaited(_pairingEvents?.cancel());
@@ -169,6 +184,7 @@ class _MobileStationState extends State<MobileStation> {
     if (_local case final local?) {
       return StationApp(
         key: ObjectKey(local),
+        androidBackground: true,
         connection: local,
         remoteActions: _FieldActions(
           hardware: local.hardware,
@@ -179,11 +195,12 @@ class _MobileStationState extends State<MobileStation> {
     if (_station case final station?) {
       return StationApp(
         key: ObjectKey(station),
+        androidBackground: true,
         connection: station,
         remoteActions: _ReceiveControls(
           station: station,
           disconnect: _disconnect,
-          reconnect: () => _openStation(station.pairing),
+          useDevice: _switchToLocal,
         ),
       );
     }
@@ -202,9 +219,16 @@ class _MobileStationState extends State<MobileStation> {
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Icon(Icons.satellite_alt_outlined, size: 38),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                      children: [
+                        const Icon(Icons.satellite_alt_outlined, size: 38),
+                        FutureBuilder<PackageInfo>(
+                          future: _package,
+                          builder: (context, snapshot) =>
+                              StationUpdatesButton(installed: snapshot.data),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 12),
                     Builder(
@@ -430,12 +454,12 @@ class _ReceiveControls extends StatefulWidget {
   const _ReceiveControls({
     required this.station,
     required this.disconnect,
-    required this.reconnect,
+    required this.useDevice,
   });
 
   final MobileStationConnection station;
   final VoidCallback disconnect;
-  final VoidCallback reconnect;
+  final VoidCallback useDevice;
 
   @override
   State<_ReceiveControls> createState() => _ReceiveControlsState();
@@ -448,6 +472,8 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
   late final AppLifecycleListener _lifecycle;
   HttpClient? _client;
   bool _playing = false;
+  bool _backgroundAudio = false;
+  bool _backgroundAudioRequested = false;
   bool _foreground = true;
   bool _voiceInUse = false;
   bool _voiceReady = false;
@@ -459,22 +485,29 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
   @override
   void initState() {
     super.initState();
+    final state = WidgetsBinding.instance.lifecycleState;
+    _foreground = state == null || state == AppLifecycleState.resumed;
+    widget.station.setForeground(_foreground);
+    if (_foreground && widget.station.connected) {
+      unawaited(_keepScreenOn(true));
+    }
     _connection = widget.station.attached.stream.listen((connected) {
       if (!mounted) return;
+      unawaited(_keepScreenOn(connected && _foreground));
       if (!connected) {
         _stop();
-        if (_control?['waiting'] == true) _keepScreenOn(false);
         _control = null;
+        _controlError = null;
         _voiceReady = false;
+        _error = null;
       }
       setState(() {});
     });
     _stationEvents = widget.station.events.listen((event) {
       if (event['type'] == 'stationControl' && mounted) {
-        final wasWaiting = _control?['waiting'] == true;
-        final waiting = event['waiting'] == true;
-        if (wasWaiting != waiting) _keepScreenOn(waiting);
         setState(() => _control = event);
+      } else if (event['type'] == 'remoteConnectionLost' && mounted) {
+        setState(() {});
       } else if (mounted && event['type'] == 'sample') {
         final ready = event['remoteVoiceReady'] == true;
         if (_voiceReady != ready) setState(() => _voiceReady = ready);
@@ -485,21 +518,32 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
       }
     });
     _lifecycle = AppLifecycleListener(
-      onResume: () => _foreground = true,
+      onResume: () {
+        _foreground = true;
+        widget.station.setForeground(true);
+        unawaited(_keepScreenOn(widget.station.connected));
+      },
       onPause: () {
         _foreground = false;
-        _stop();
+        widget.station.setForeground(false);
+        unawaited(_keepScreenOn(false));
+        if (!_backgroundAudio && !_voiceInUse) _stop();
       },
     );
   }
 
-  void _keepScreenOn(bool enabled) {
-    unawaited(_audio.invokeMethod<void>('keepScreenOn', enabled));
+  Future<void> _keepScreenOn(bool enabled) async {
+    try {
+      await _audio.invokeMethod<void>('keepScreenOn', enabled);
+    } on Exception {
+      // The station connection can still run without screen-awake support.
+    }
   }
 
   Future<void> _takeControl() async {
     final status = _control;
-    if (_requestingControl || !widget.station.connected || status == null) {
+    final session = widget.station.session;
+    if (_requestingControl || session == null || status == null) {
       return;
     }
     final waiting = status['waiting'] == true;
@@ -538,7 +582,7 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
         ),
       );
     }
-    if (!mounted || action == null || !widget.station.connected) return;
+    if (!mounted || action == null || widget.station.session != session) return;
     setState(() {
       _requestingControl = true;
       _controlError = null;
@@ -546,19 +590,34 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
     try {
       await widget.station.requestControl(action, passId: passId);
     } on HttpException catch (error) {
-      if (mounted) setState(() => _controlError = error.message);
+      if (mounted && widget.station.session == session)
+        setState(() => _controlError = error.message);
     } on Exception catch (error) {
-      if (mounted) setState(() => _controlError = error.toString());
+      if (mounted && widget.station.session == session)
+        setState(() => _controlError = error.toString());
     } finally {
       if (mounted) setState(() => _requestingControl = false);
     }
   }
 
-  void _stop() {
+  Future<void> _setBackgroundAudio(bool active) async {
+    _backgroundAudioRequested = active;
+    if (!active) _backgroundAudio = false;
+    try {
+      await stationBackgroundChannel.invokeMethod<void>('receiveAudio', active);
+      if (mounted && active && _backgroundAudioRequested)
+        _backgroundAudio = true;
+    } on Exception {
+      // Receive audio remains available while the app is visible.
+    }
+  }
+
+  void _stop({bool forPtt = false}) {
     final client = _client;
     _client = null;
     client?.close(force: true);
     _playing = false;
+    if (!forPtt) unawaited(_setBackgroundAudio(false));
     unawaited(_audio.invokeMethod<void>('stop'));
     if (mounted) setState(() {});
   }
@@ -573,6 +632,8 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
       _error = null;
     });
     try {
+      if (!_backgroundAudio) await _setBackgroundAudio(true);
+      if (_client != client) return;
       final request = await pairing.request(
         client,
         'GET',
@@ -623,9 +684,10 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
     _lifecycle.dispose();
     unawaited(_connection.cancel());
     unawaited(_stationEvents.cancel());
-    if (_control?['waiting'] == true) _keepScreenOn(false);
+    unawaited(_keepScreenOn(false));
     _client?.close(force: true);
     _client = null;
+    unawaited(_setBackgroundAudio(false));
     unawaited(_audio.invokeMethod<void>('stop'));
     super.dispose();
   }
@@ -641,8 +703,13 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
           if (widget.station.connectionLost)
             FilledButton(
               style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
-              onPressed: widget.reconnect,
+              onPressed: widget.station.reconnect,
               child: const Text('Reconnect'),
+            ),
+          if (widget.station.connectionLost)
+            TextButton(
+              onPressed: widget.useDevice,
+              child: const Text('Use this device'),
             ),
           if (_control case final status? when status['allowed'] != true)
             FilledButton(
@@ -686,14 +753,18 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
                 : 'Start a voice pass with Split CAT to transmit.',
             pauseListening: () {
               final resume = _client != null;
-              _stop();
+              _stop(forPtt: resume);
               setState(() => _voiceInUse = true);
               return resume;
             },
             resumeListening: (resume) {
               if (!mounted) return;
               setState(() => _voiceInUse = false);
-              if (resume && _foreground) unawaited(_listen());
+              if (resume && (_foreground || _backgroundAudio)) {
+                unawaited(_listen());
+              } else {
+                unawaited(_setBackgroundAudio(false));
+              }
             },
           ),
           IconButton(

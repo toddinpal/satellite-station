@@ -26,6 +26,7 @@ class OperatorReports extends StatefulWidget {
     this.satellite,
     this.preview,
     this.celestial = true,
+    this.secondGrid,
   });
 
   final StationConnection connection;
@@ -33,14 +34,13 @@ class OperatorReports extends StatefulWidget {
   final String? satellite;
   final StationMessage? preview;
   final bool celestial;
+  final String? secondGrid;
 
   @override
   State<OperatorReports> createState() => _OperatorReportsState();
 }
 
 class _OperatorReportsState extends State<OperatorReports> {
-  final _grid = TextEditingController();
-  final _form = GlobalKey<FormState>();
   late final StreamSubscription<StationMessage> _events;
   late StationMessage? _position = widget.preview;
   String _kind = 'passes';
@@ -52,6 +52,7 @@ class _OperatorReportsState extends State<OperatorReports> {
   int _unavailable = 0;
   String? _error;
   List<StationMessage> _rows = [];
+  bool get _hasSecondObserver => widget.secondGrid?.isNotEmpty == true;
 
   @override
   void initState() {
@@ -80,12 +81,10 @@ class _OperatorReportsState extends State<OperatorReports> {
   @override
   void dispose() {
     unawaited(_events.cancel());
-    _grid.dispose();
     super.dispose();
   }
 
   void _generate() {
-    if (!_form.currentState!.validate()) return;
     setState(() {
       _request = DateTime.now().microsecondsSinceEpoch;
       _rows = [];
@@ -100,7 +99,8 @@ class _OperatorReportsState extends State<OperatorReports> {
       'kind': _kind,
       'hours': _hours,
       'stepMinutes': _step,
-      'secondGrid': _grid.text.trim(),
+      if (_hasSecondObserver && (_kind == 'passes' || _kind == 'positions'))
+        'secondGrid': widget.secondGrid,
       'allSaved': _allSaved,
     });
   }
@@ -113,7 +113,7 @@ class _OperatorReportsState extends State<OperatorReports> {
       'Peak (UTC)',
       'Max el (°)',
       'Duration (s)',
-      if (_grid.text.trim().isNotEmpty) 'Common visibility (UTC)',
+      if (_hasSecondObserver) 'Common visibility (UTC)',
     ],
     'positions' => [
       'Time (UTC)',
@@ -123,7 +123,7 @@ class _OperatorReportsState extends State<OperatorReports> {
       'RX (Hz)',
       'TX (Hz)',
       'MA',
-      if (_grid.text.trim().isNotEmpty) ...[
+      if (_hasSecondObserver) ...[
         'Second az (°)',
         'Second el (°)',
         'Second range (km)',
@@ -148,7 +148,7 @@ class _OperatorReportsState extends State<OperatorReports> {
         _time(row['peak']),
         _number(row['maximumDeg']),
         _number(row['durationSeconds'], 0),
-        if (_grid.text.trim().isNotEmpty)
+        if (_hasSecondObserver)
           (row['commonVisibility'] as List)
               .cast<StationMessage>()
               .map(
@@ -165,7 +165,7 @@ class _OperatorReportsState extends State<OperatorReports> {
         _number(row['rxHz'], 0),
         _number(row['txHz'], 0),
         _number(row['orbitPhase']),
-        if (_grid.text.trim().isNotEmpty) ...[
+        if (_hasSecondObserver) ...[
           _number(second?['azimuthDeg']),
           _number(second?['elevationDeg']),
           _number(second?['rangeKm']),
@@ -266,7 +266,7 @@ class _OperatorReportsState extends State<OperatorReports> {
         defaultTargetPlatform == TargetPlatform.linux;
     final phase = _position?['orbitPhase'] as num?;
     final squint = _position?['nadirSquintDeg'] as num?;
-    final grid = gridCenter(_grid.text);
+    final grid = gridCenter(widget.secondGrid ?? '');
     final extraSite = grid == null
         ? null
         : observerGeometry(_position, grid.latitude, grid.longitude);
@@ -275,148 +275,131 @@ class _OperatorReportsState extends State<OperatorReports> {
       content: SizedBox(
         width: 760,
         height: 510,
-        child: Form(
-          key: _form,
-          child: ListView(
-            children: [
-              DropdownButtonFormField<String>(
-                initialValue: _kind,
-                decoration: const InputDecoration(labelText: 'Report'),
-                items: [
-                  for (final entry in _reportNames.entries)
-                    if (widget.celestial ||
-                        entry.key == 'passes' ||
-                        entry.key == 'positions')
-                      DropdownMenuItem(
-                        value: entry.key,
-                        child: Text(entry.value),
-                      ),
-                ],
+        child: ListView(
+          children: [
+            DropdownButtonFormField<String>(
+              initialValue: _kind,
+              decoration: const InputDecoration(labelText: 'Report'),
+              items: [
+                for (final entry in _reportNames.entries)
+                  if (widget.celestial ||
+                      entry.key == 'passes' ||
+                      entry.key == 'positions')
+                    DropdownMenuItem(
+                      value: entry.key,
+                      child: Text(entry.value),
+                    ),
+              ],
+              onChanged: _loading
+                  ? null
+                  : (value) => setState(() {
+                      _kind = value!;
+                      _rows = [];
+                      _hours = _hours > 48 && _kind != 'passes' ? 24 : _hours;
+                    }),
+            ),
+            const SizedBox(height: 8),
+            if (satelliteBased && widget.satellite != null)
+              Text('Selected satellite · ${widget.satellite}'),
+            if (satelliteBased && phase != null && squint != null)
+              Tooltip(
+                message:
+                    'Nadir squint assumes an Earth-pointing antenna on the spacecraft.',
+                child: Text(
+                  'Orbital phase (MA) ${_number(phase)} of 256 · Nadir squint ${_number(squint)}°',
+                ),
+              ),
+            if (_kind == 'passes')
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                title: const Text('Include all saved satellites'),
+                value: _allSaved,
                 onChanged: _loading
                     ? null
-                    : (value) => setState(() {
-                        _kind = value!;
-                        _rows = [];
-                        _hours = _hours > 48 && _kind != 'passes' ? 24 : _hours;
-                      }),
+                    : (value) => setState(() => _allSaved = value!),
               ),
-              const SizedBox(height: 8),
-              if (satelliteBased && widget.satellite != null)
-                Text('Selected satellite · ${widget.satellite}'),
-              if (satelliteBased && phase != null && squint != null)
-                Tooltip(
-                  message:
-                      'Nadir squint assumes an Earth-pointing antenna on the spacecraft.',
-                  child: Text(
-                    'Orbital phase (MA) ${_number(phase)} of 256 · Nadir squint ${_number(squint)}°',
-                  ),
-                ),
-              if (_kind == 'passes')
-                CheckboxListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: const Text('Include all saved satellites'),
-                  value: _allSaved,
+            if (satelliteBased && _hasSecondObserver)
+              Text('Second observer · ${widget.secondGrid}'),
+            if (satelliteBased && extraSite != null)
+              Text(
+                'Second observer now · Az ${_number(extraSite['azimuthDeg'])}° · '
+                'El ${_number(extraSite['elevationDeg'])}° · Range ${_number(extraSite['rangeKm'])} km',
+              ),
+            const SizedBox(height: 8),
+            Wrap(
+              spacing: 12,
+              children: [
+                DropdownButton<int>(
+                  value: _hours,
+                  items: [
+                    for (final hours in [
+                      6,
+                      12,
+                      24,
+                      48,
+                      if (_kind == 'passes') 168,
+                    ])
+                      DropdownMenuItem(
+                        value: hours,
+                        child: Text('Next $hours hours'),
+                      ),
+                  ],
                   onChanged: _loading
                       ? null
-                      : (value) => setState(() => _allSaved = value!),
+                      : (value) => setState(() => _hours = value!),
                 ),
-              if (satelliteBased)
-                TextFormField(
-                  controller: _grid,
-                  enabled: !_loading,
-                  textCapitalization: TextCapitalization.characters,
-                  decoration: const InputDecoration(
-                    labelText: 'Second observer grid (optional)',
-                  ),
-                  onChanged: (_) => setState(() => _rows = []),
-                  validator: (value) =>
-                      value == null ||
-                          value.trim().isEmpty ||
-                          gridCenter(value) != null
-                      ? null
-                      : 'Enter a 4-, 6-, or 8-character Maidenhead grid.',
-                ),
-              if (satelliteBased && extraSite != null)
-                Text(
-                  'Second observer now · Az ${_number(extraSite['azimuthDeg'])}° · '
-                  'El ${_number(extraSite['elevationDeg'])}° · Range ${_number(extraSite['rangeKm'])} km',
-                ),
-              const SizedBox(height: 8),
-              Wrap(
-                spacing: 12,
-                children: [
+                if (_kind != 'passes')
                   DropdownButton<int>(
-                    value: _hours,
+                    value: _step,
                     items: [
-                      for (final hours in [
-                        6,
-                        12,
-                        24,
-                        48,
-                        if (_kind == 'passes') 168,
-                      ])
+                      for (final step in [1, 5, 15, 30, 60])
                         DropdownMenuItem(
-                          value: hours,
-                          child: Text('Next $hours hours'),
+                          value: step,
+                          child: Text('Every $step min'),
                         ),
                     ],
                     onChanged: _loading
                         ? null
-                        : (value) => setState(() => _hours = value!),
+                        : (value) => setState(() => _step = value!),
                   ),
-                  if (_kind != 'passes')
-                    DropdownButton<int>(
-                      value: _step,
-                      items: [
-                        for (final step in [1, 5, 15, 30, 60])
-                          DropdownMenuItem(
-                            value: step,
-                            child: Text('Every $step min'),
-                          ),
-                      ],
-                      onChanged: _loading
-                          ? null
-                          : (value) => setState(() => _step = value!),
-                    ),
-                ],
+              ],
+            ),
+            if (_loading) const LinearProgressIndicator(),
+            if (_error case final error?)
+              Text(
+                error,
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
               ),
-              if (_loading) const LinearProgressIndicator(),
-              if (_error case final error?)
-                Text(
-                  error,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error),
+            if (_unavailable > 0)
+              Text('Keps unavailable for $_unavailable satellites.'),
+            if (_request != null &&
+                !_loading &&
+                _rows.isEmpty &&
+                _error == null)
+              const Text('No results.'),
+            if (_rows.isNotEmpty) ...[
+              Text('${_rows.length} rows · UTC'),
+              if (_rows.length > 30)
+                const Text(
+                  'Showing the first 30 rows. CSV and print include the complete report.',
                 ),
-              if (_unavailable > 0)
-                Text('Keps unavailable for $_unavailable satellites.'),
-              if (_request != null &&
-                  !_loading &&
-                  _rows.isEmpty &&
-                  _error == null)
-                const Text('No results.'),
-              if (_rows.isNotEmpty) ...[
-                Text('${_rows.length} rows · UTC'),
-                if (_rows.length > 30)
-                  const Text(
-                    'Showing the first 30 rows. CSV and print include the complete report.',
-                  ),
-                ..._rows
-                    .take(30)
-                    .map(
-                      (row) => ListTile(
-                        dense: true,
-                        title: Text(_cells(row).first),
-                        subtitle: Text(
-                          [
-                            for (final (index, text) in _cells(row).indexed)
-                              if (index > 0 && text.isNotEmpty)
-                                '${_columns[index]} $text',
-                          ].join(' · '),
-                        ),
+              ..._rows
+                  .take(30)
+                  .map(
+                    (row) => ListTile(
+                      dense: true,
+                      title: Text(_cells(row).first),
+                      subtitle: Text(
+                        [
+                          for (final (index, text) in _cells(row).indexed)
+                            if (index > 0 && text.isNotEmpty)
+                              '${_columns[index]} $text',
+                        ].join(' · '),
                       ),
                     ),
-              ],
+                  ),
             ],
-          ),
+          ],
         ),
       ),
       actions: [

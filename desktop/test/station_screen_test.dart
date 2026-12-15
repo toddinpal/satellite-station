@@ -11,6 +11,7 @@ import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:satellite_station/bridge.dart';
 import 'package:satellite_station/city_lights_texture.dart';
 import 'package:satellite_station/field_hardware.dart';
@@ -28,12 +29,14 @@ class TestConnection implements StationConnection {
     this.issAlternatives,
     this.displayPreferences,
     this.phoneObserver,
+    this.viewOnly = false,
   });
 
   final StationMessage? cableWrap;
   final List<StationMessage>? issAlternatives;
   final StationMessage? displayPreferences;
   final StationMessage? phoneObserver;
+  final bool viewOnly;
   final _events = StreamController<StationMessage>.broadcast();
   final sent = <StationMessage>[];
 
@@ -41,56 +44,60 @@ class TestConnection implements StationConnection {
   Stream<StationMessage> get events => _events.stream;
 
   @override
-  Future<void> start() async => show({
-    'type': 'ready',
-    'canRestartHamlib': true,
-    if (phoneObserver != null) 'observer': phoneObserver,
-    if (cableWrap != null) 'cableWrap': cableWrap,
-    'location': {
-      'latitudeDeg': 39.7392,
-      'longitudeDeg': -104.9903,
-      'grid': 'DM79MR',
-    },
-    'settings': {
-      'observer': {
+  Future<void> start() async {
+    if (viewOnly) show({'type': 'stationControl', 'allowed': false});
+    show({
+      'type': 'ready',
+      'canRestartHamlib': true,
+      if (viewOnly) 'viewOnlyBrowsing': true,
+      if (phoneObserver != null) 'observer': phoneObserver,
+      if (cableWrap != null) 'cableWrap': cableWrap,
+      'location': {
         'latitudeDeg': 39.7392,
         'longitudeDeg': -104.9903,
-        'heightM': 1600,
+        'grid': 'DM79MR',
       },
-      'preferences': {
-        'orbitSource': 'amsat',
-        'radioAddress': '127.0.0.1:4532',
-        'rotatorAddress': '127.0.0.1:4533',
-        'vfo': 'VFOA',
-        'splitTxSeconds': 15,
-        'minimumElevation': 5,
-        'plot': 'sky',
-        'rigctld': {'serial': 'COM17'},
-        'rotctld': {'serial': 'COM5'},
-        ...?displayPreferences,
+      'settings': {
+        'observer': {
+          'latitudeDeg': 39.7392,
+          'longitudeDeg': -104.9903,
+          'heightM': 1600,
+        },
+        'preferences': {
+          'orbitSource': 'amsat',
+          'radioAddress': '127.0.0.1:4532',
+          'rotatorAddress': '127.0.0.1:4533',
+          'vfo': 'VFOA',
+          'splitTxSeconds': 15,
+          'minimumElevation': 5,
+          'plot': 'sky',
+          'rigctld': {'serial': 'COM17'},
+          'rotctld': {'serial': 'COM5'},
+          ...?displayPreferences,
+        },
       },
-    },
-    'groups': [
-      {
-        'id': 'all',
-        'name': 'All amateur',
-        'savedIds': [25544, 27607],
-      },
-      {'id': 'noaa', 'name': 'NOAA satellites', 'savedIds': []},
-    ],
-    'satellites': [
-      {
-        'noradId': 25544,
-        'name': 'ISS FM voice repeater',
-        'downlinkHz': 437800000,
-        'uplinkHz': 145990000,
-        'downlinkMode': 'FM',
-        'uplinkMode': 'FM',
-        if (issAlternatives != null) 'alternatives': issAlternatives,
-      },
-      {'noradId': 27607, 'name': 'SO-50 FM', 'downlinkHz': 436795000},
-    ],
-  });
+      'groups': [
+        {
+          'id': 'all',
+          'name': 'All amateur',
+          'savedIds': [25544, 27607],
+        },
+        {'id': 'noaa', 'name': 'NOAA satellites', 'savedIds': []},
+      ],
+      'satellites': [
+        {
+          'noradId': 25544,
+          'name': 'ISS FM voice repeater',
+          'downlinkHz': 437800000,
+          'uplinkHz': 145990000,
+          'downlinkMode': 'FM',
+          'uplinkMode': 'FM',
+          if (issAlternatives != null) 'alternatives': issAlternatives,
+        },
+        {'noradId': 27607, 'name': 'SO-50 FM', 'downlinkHz': 436795000},
+      ],
+    });
+  }
 
   void show(StationMessage event) => _events.add(event);
 
@@ -230,6 +237,114 @@ void main() {
     await tester.pump();
   });
 
+  testWidgets('Android keeps a standalone live pass scheduled while paused', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(410, 890));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final service = <Object?>[];
+    messenger.setMockMethodCallHandler(stationBackgroundChannel, (call) async {
+      expect(call.method, 'tracking');
+      service.add(call.arguments);
+      return null;
+    });
+    addTearDown(
+      () => messenger.setMockMethodCallHandler(stationBackgroundChannel, null),
+    );
+    final bridge = TestConnection();
+    final connection = _TestFieldConnection(bridge, hardware: FieldHardware());
+    await tester.pumpWidget(
+      StationApp(
+        connection: connection,
+        remoteActions: const SizedBox(),
+        androidBackground: true,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Track live'));
+    await tester.tap(find.text('Track live'));
+    await tester.pumpAndSettle();
+    expect(service, [true]);
+    expect(bridge.sent.last['command'], 'live');
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
+    await tester.pump();
+    expect(bridge.sent.any((message) => message['command'] == 'stop'), isFalse);
+    bridge.show({'type': 'done'});
+    await tester.pump();
+    expect(service, [true, false]);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+    tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('Upcoming AOS can show live passes with yellow LOS text', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final connection = TestConnection();
+    await tester.pumpWidget(StationApp(connection: connection));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Upcoming AOS'));
+    await tester.pumpAndSettle();
+
+    final now = DateTime.now().toUtc();
+    void upcoming() {
+      final request = connection.sent.last;
+      expect(request['command'], 'upcoming');
+      connection.show({
+        'type': 'upcoming',
+        'requestId': request['requestId'],
+        'group': request['group'],
+        'minimumElevation': 5,
+        'unavailable': 0,
+        'satellites': [
+          {
+            'noradId': 27607,
+            'name': 'SO-50 next pass',
+            'startsAt': now.add(const Duration(hours: 1)).toIso8601String(),
+          },
+        ],
+      });
+    }
+
+    upcoming();
+    await tester.pumpAndSettle();
+    expect(connection.sent.last['command'], 'upcoming');
+    await tester.tap(find.text('Show visible satellites'));
+    await tester.pumpAndSettle();
+    upcoming();
+    await tester.pumpAndSettle();
+    final request = connection.sent.last;
+    expect(request['command'], 'visible');
+    connection.show({
+      'type': 'visible',
+      'requestId': request['requestId'],
+      'group': request['group'],
+      'satellites': [
+        {
+          'noradId': 27607,
+          'name': 'SO-50 current pass',
+          'startsAt': now
+              .subtract(const Duration(minutes: 3))
+              .toIso8601String(),
+          'endsAt': now.add(const Duration(minutes: 4)).toIso8601String(),
+          'elevationDeg': 24,
+        },
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('SO-50 current pass'), findsOneWidget);
+    expect(find.text('SO-50 next pass'), findsOneWidget);
+    final los = find.textContaining(RegExp(r'^LOS in '));
+    expect(tester.widget<Text>(los).style?.color, const Color(0xFFFFD766));
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'Preview path plots the selected pass without starting tracking',
     (tester) async {
@@ -344,6 +459,126 @@ void main() {
     );
     expect(find.text('Persistent receive controls'), findsOneWidget);
     expect(find.text('Confirm untwisted heading'), findsOneWidget);
+  });
+
+  testWidgets('view-only phone previews and browses without hardware control', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(410, 890));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final connection = TestConnection(viewOnly: true);
+    await tester.pumpWidget(
+      StationApp(connection: connection, remoteActions: const SizedBox()),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.text('View only'), findsOneWidget);
+    expect(find.text('Calculating AOS and LOS…'), findsOneWidget);
+    expect(
+      connection.sent.map((message) => message['command']),
+      unorderedEquals(['orbitStatus', 'preview']),
+    );
+    final preview = connection.sent.lastWhere((m) => m['command'] == 'preview');
+    final start = DateTime.now().toUtc().add(const Duration(minutes: 5));
+    connection.show({
+      'type': 'preview',
+      'requestId': preview['requestId'],
+      'azimuthDeg': 45,
+      'elevationDeg': -20,
+      'rangeKm': 4825.7,
+      'rxHz': 437802000,
+      'txHz': 145988000,
+      'pass': {
+        'aosAt': start.toIso8601String(),
+        'losAt': start.add(const Duration(minutes: 7)).toIso8601String(),
+      },
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('Calculating AOS and LOS…'), findsNothing);
+    expect(find.text('437.802000 MHz'), findsOneWidget);
+    await tester.ensureVisible(find.text('Track live'));
+    expect(
+      tester
+          .widget<FilledButton>(
+            find.ancestor(
+              of: find.text('Track live'),
+              matching: find.byType(FilledButton),
+            ),
+          )
+          .onPressed,
+      isNull,
+    );
+
+    final navigation = find.byType(NavigationBar);
+    await tester.tap(
+      find.descendant(of: navigation, matching: find.text('Satellites')),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Upcoming AOS'));
+    await tester.pumpAndSettle();
+    final upcoming = connection.sent.last;
+    expect(upcoming['command'], 'upcoming');
+    connection.show({'type': 'stationControl', 'allowed': false});
+    connection.show({
+      'type': 'upcoming',
+      'group': upcoming['group'],
+      'requestId': upcoming['requestId'],
+      'minimumElevation': 5,
+      'unavailable': 0,
+      'satellites': [
+        {
+          'noradId': 27607,
+          'name': 'SO-50 FM',
+          'startsAt': start.toIso8601String(),
+        },
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(find.text('SO-50 FM'), findsOneWidget);
+    await tester.tap(find.text('SO-50 FM'));
+    await tester.pumpAndSettle();
+    expect(connection.sent.last['command'], 'preview');
+    expect(connection.sent.last['noradId'], 27607);
+    await tester.tap(
+      find.descendant(of: navigation, matching: find.text('Satellites')),
+    );
+    await tester.pumpAndSettle();
+    connection.show({
+      'type': 'remoteConnectionLost',
+      'retrying': true,
+      'message': 'The station connection dropped.',
+    });
+    await tester.pumpAndSettle();
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 1);
+    expect(find.text('Reconnecting'), findsOneWidget);
+    final beforeRecovery = connection.sent.length;
+    await connection.start();
+    await tester.pumpAndSettle();
+    expect(tester.widget<NavigationBar>(navigation).selectedIndex, 1);
+    expect(find.text('Reconnecting'), findsNothing);
+    expect(find.text('View only'), findsOneWidget);
+    final recovery = connection.sent.skip(beforeRecovery);
+    expect(
+      recovery.map((message) => message['command']),
+      unorderedEquals(['orbitStatus', 'preview', 'upcoming']),
+    );
+    expect(
+      recovery.firstWhere(
+        (message) => message['command'] == 'preview',
+      )['noradId'],
+      27607,
+    );
+    await tester.tap(
+      find.descendant(of: navigation, matching: find.text('Station')),
+    );
+    await tester.pumpAndSettle();
+    final updates = find.textContaining(RegExp(r'^Updates(?: · .+)?$'));
+    await tester.ensureVisible(updates);
+    await tester.tap(updates);
+    await tester.pumpAndSettle();
+    expect(find.text('Satellite Station updates'), findsOneWidget);
+    expect(find.text('Check for updates'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
   });
 
   testWidgets('mobile rails and tabs fit short layouts with enlarged text', (
@@ -947,6 +1182,12 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.byTooltip('Station settings'));
     await tester.pumpAndSettle();
+    await tester.ensureVisible(find.text('Updates'));
+    await tester.tap(find.text('Updates'));
+    await tester.pumpAndSettle();
+    expect(find.text('Check for updates'), findsOneWidget);
+    expect(find.text('Download latest version'), findsOneWidget);
+    await tester.ensureVisible(find.text('Observer'));
     await tester.tap(find.text('Observer'));
     await tester.pumpAndSettle();
     expect(find.text('Maidenhead grid · DM79MR'), findsOneWidget);
@@ -1088,6 +1329,62 @@ void main() {
     await tester.pumpWidget(const SizedBox());
   });
 
+  testWidgets('pass reports reuse the second observer saved in Settings', (
+    tester,
+  ) async {
+    final bridge = TestConnection();
+    final ready = bridge.events.firstWhere((event) => event['type'] == 'ready');
+    await tester.pumpWidget(StationApp(connection: bridge));
+    await tester.pumpAndSettle();
+    final startup = await ready;
+    await tester.tap(find.byTooltip('Station settings'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Observer'));
+    await tester.pumpAndSettle();
+    final field = find.widgetWithText(
+      TextFormField,
+      'Second observer grid (optional)',
+    );
+    await tester.ensureVisible(field);
+    await tester.enterText(field, 'fn31pr');
+    await tester.tap(find.text('Apply'));
+    await tester.pumpAndSettle();
+    final saved = bridge.sent.last;
+    expect(saved['command'], 'saveStationSettings');
+    expect(saved['settings']['observer']['secondGrid'], 'FN31PR');
+    bridge.show({
+      'type': 'stationSettings',
+      'settings': saved['settings'],
+      'location': startup['location'],
+    });
+    await tester.pumpAndSettle();
+    for (var attempt = 0; attempt < 2; attempt++) {
+      await tester.tap(find.byTooltip('Operator tools'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Pass reports and ephemerides'));
+      await tester.pumpAndSettle();
+      expect(
+        find.widgetWithText(TextFormField, 'Second observer grid (optional)'),
+        findsNothing,
+      );
+      expect(find.text('Second observer · FN31PR'), findsOneWidget);
+      await tester.tap(find.text('Generate'));
+      await tester.pump();
+      final request = bridge.sent.last;
+      expect(request['command'], 'operatorReport');
+      expect(request['secondGrid'], 'FN31PR');
+      bridge.show({
+        'type': 'operatorReport',
+        'requestId': request['requestId'],
+        'rows': <StationMessage>[],
+      });
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Close'));
+      await tester.pumpAndSettle();
+    }
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets(
     'device location fills observer coordinates for review before saving',
     (tester) async {
@@ -1209,12 +1506,19 @@ void main() {
         bridge.sent.where((event) => event['command'] == 'saveObserver'),
         isEmpty,
       );
+      final secondObserver = find.widgetWithText(
+        TextFormField,
+        'Second observer grid (optional)',
+      );
+      await tester.ensureVisible(secondObserver);
+      await tester.enterText(secondObserver, 'fn31pr');
       await tester.tap(find.text('Apply'));
       await tester.pumpAndSettle();
       const observer = {
         'latitudeDeg': 40.123456,
         'longitudeDeg': -105.654321,
         'heightM': 1644,
+        'secondGrid': 'FN31PR',
       };
       expect(bridge.sent.last, {'command': 'saveObserver', ...observer});
       bridge.show({
@@ -2495,6 +2799,13 @@ void main() {
   testWidgets('upcoming catalog selects and queues a predicted AOS', (
     tester,
   ) async {
+    PackageInfo.setMockInitialValues(
+      appName: 'Satellite Station',
+      packageName: 'net.satellitestation.satellite_station',
+      version: '0.3.15',
+      buildNumber: '25',
+      buildSignature: '',
+    );
     tester.view.physicalSize = const Size(1050, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
@@ -2597,11 +2908,11 @@ void main() {
     expect(labels[3].data, startsWith('LOS '));
     expect(labels[0].style!.color, const Color(0xFF8BE3A2));
     expect(labels[2].style!.color, const Color(0xFF8BE3A2));
-    expect(labels[3].style!.color, const Color(0xFFFF8A88));
+    expect(labels[3].style!.color, const Color(0xFFFFD766));
     expect(find.text('Local time'), findsNothing);
     expect(
       titles.last,
-      'Satellite Station · 39.7392° N, 104.9903° W · Grid DM79MR · '
+      'Satellite Station 0.3.15 · 39.7392° N, 104.9903° W · Grid DM79MR · '
       'SO-50 FM · RX 436.796234 MHz · TX 145.849532 MHz',
     );
     bridge.show({

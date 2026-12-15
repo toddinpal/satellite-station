@@ -49,8 +49,10 @@ class _PassPathDialogState extends State<PassPathDialog> {
   void initState() {
     super.initState();
     _subscription = widget.connection.events.listen((event) {
-      if (event['type'] != 'previewPath' ||
-          event['requestId'] != widget.request['requestId']) {
+      final response =
+          event['type'] == 'previewPath' ||
+          event['type'] == 'error' && event['operation'] == 'previewPath';
+      if (!response || event['requestId'] != widget.request['requestId']) {
         return;
       }
       _deadline.cancel();

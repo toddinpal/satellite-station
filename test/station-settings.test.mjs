@@ -102,6 +102,19 @@ test("an observer on a grid boundary keeps the same locator after saving and reo
   assert.deepEqual((await loadStationSettings(path)).location, location);
 });
 
+test("the optional second observer survives reload and clears without changing the station location", async (t) => {
+  const path = await fixture(t);
+  const initial = await loadStationSettings(path);
+  const updated = await saveStationSettings(path, { observer: { secondGrid: " fn31pr " } });
+  assert.deepEqual(updated.location, initial.location);
+  assert.deepEqual(updated.settings.observer, { ...initial.settings.observer, secondGrid: "FN31PR" });
+  await saveStationSettings(path, { preferences: { plot: "world" } });
+  assert.equal((await loadStationSettings(path)).settings.observer.secondGrid, "FN31PR");
+  await assert.rejects(saveStationSettings(path, { observer: { secondGrid: "ZZ99" } }), /Maidenhead/);
+  await saveStationSettings(path, { observer: { secondGrid: "" } });
+  assert.deepEqual((await loadStationSettings(path)).settings.observer, initial.settings.observer);
+});
+
 test("a missing port starts both configured Hamlib executables with the expected options", {
   skip: process.platform === "win32" && "fixture uses a POSIX executable script",
 }, async (t) => {

@@ -163,17 +163,25 @@ export function priorityIds(value: unknown): number[] {
   return [...new Set(value.map(parseNoradId))];
 }
 
+function secondObserverGrid(value: unknown): string | undefined {
+  if (value === undefined || typeof value === "string" && !value.trim()) return undefined;
+  maidenheadCenter(value);
+  return (value as string).trim().toUpperCase();
+}
+
 function state(data: Record<string, unknown>) {
   const profile = parseLiveProfile(data);
   const observer = object(data.observer, "Observer");
   // The validated degree values avoid rounding across a grid boundary on a radians round trip.
   const latitudeDeg = observer.latitudeDeg as number;
   const longitudeDeg = observer.longitudeDeg as number;
+  const secondGrid = secondObserverGrid(observer.secondGrid);
   return { profile, location: { latitudeDeg, longitudeDeg, grid: maidenheadGrid(latitudeDeg, longitudeDeg) }, settings: {
     observer: {
       latitudeDeg,
       longitudeDeg,
       heightM: observer.heightM,
+      ...(secondGrid ? { secondGrid } : {}),
     },
     rotator: profile.rotator,
     preferences: preferences(data.preferences),
@@ -336,12 +344,13 @@ export async function addStationSatellite(path: string, value: unknown) {
 export async function saveStationSettings(path: string, value: unknown) {
   const changes = object(value, "Station settings");
   const data = object(await readJson(path), "Station profile");
-  const { grid, ...observer } = object(changes.observer, "Observer");
+  const { grid, secondGrid, ...observer } = object(changes.observer, "Observer");
   const updatedPreferences = object(changes.preferences, "Station preferences");
   const candidate = {
     ...data,
     observer: { ...object(data.observer, "Observer"), ...observer,
-      ...(grid === undefined ? {} : maidenheadCenter(grid)) },
+      ...(grid === undefined ? {} : maidenheadCenter(grid)),
+      ...(secondGrid === undefined ? {} : { secondGrid: secondObserverGrid(secondGrid) }) },
     rotator: { ...object(data.rotator, "Rotator"), ...object(changes.rotator, "Rotator") },
     preferences: { ...object(data.preferences, "Station preferences"), ...updatedPreferences,
       ...(updatedPreferences.orbitSources === undefined && updatedPreferences.orbitSource !== undefined

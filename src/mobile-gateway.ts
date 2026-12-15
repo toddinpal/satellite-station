@@ -41,7 +41,7 @@ const commandKeys: Record<string, readonly string[]> = {
   replay: [],
   stopPreview: [],
   calibrateCableWrap: [],
-  saveObserver: ["latitudeDeg", "longitudeDeg", "heightM", "grid"],
+  saveObserver: ["latitudeDeg", "longitudeDeg", "heightM", "grid", "secondGrid"],
   addSatellite: ["target"],
   saveTransponder: ["noradId", "presetId", "transponder"],
   startHamlib: ["daemon"],
@@ -59,7 +59,7 @@ export function stationCommand(message: Message, radioAddress = "127.0.0.1:4532"
   }
   if (command === "saveObserver") {
     const { command: _, ...observer } = result;
-    if (typeof observer.grid !== "string" &&
+    if (typeof observer.grid !== "string" && typeof observer.secondGrid !== "string" &&
         (typeof observer.latitudeDeg !== "number" || typeof observer.longitudeDeg !== "number")) {
       throw new Error("Enter observer coordinates or a Maidenhead grid.");
     }
@@ -79,6 +79,7 @@ export function stationCommand(message: Message, radioAddress = "127.0.0.1:4532"
 
 const stationOperations = new Set(["live", "replay", "rotatorHome", "restoreCablePosition", "calibrateCableWrap",
   "saveStationSettings", "saveObserver", "saveDisplayPreferences", "saveRotatorPreference", "testHamlib", "startHamlib", "restartHamlib", "singleCatTx"]);
+const browsingCommands = new Set(["preview", "previewPath", "stopPreview", "visible", "upcoming", "orbitStatus"]);
 
 function json(res: ServerResponse, status: number, message?: Message) {
   if (res.destroyed || res.writableEnded) return;
@@ -208,7 +209,7 @@ export function startGateway(
   const forward = (message: Message, side: "desktop" | "phone") => {
     const command = message.command as string;
     const brokerRequest = handoff && stationOperations.has(command) ? handoff.begin(command) : undefined;
-    sendWorker({ ...message, brokerRequest, gatewayOrigin: side });
+    sendWorker({ ...message, browseSession: undefined, brokerRequest, gatewayOrigin: side });
     if (brokerRequest !== undefined) reportControl(handoff!.owner);
   };
   const configuredDevices = () => {
@@ -308,10 +309,11 @@ export function startGateway(
     if (voice?.session === current) expireVoice(voice);
     current.audio?.destroy();
     current.events.destroy();
+    if (ready?.viewOnlyBrowsing === true) sendWorker({ command: "stopPhoneBrowsing" });
     const previous = handoff?.owner;
     if (!handoff || handoff.disconnect("phone") || previous === "phone") {
       sendWorker({ command: "stop" });
-      sendWorker({ command: "stopPreview" });
+      if (ready?.viewOnlyBrowsing !== true) sendWorker({ command: "stopPreview" });
     }
     reportControl(previous);
   }
@@ -321,6 +323,13 @@ export function startGateway(
     try {
       event = JSON.parse(line) as Message;
     } catch {
+      return;
+    }
+    if (typeof event.browseSession === "string") {
+      if (event.browseSession === session?.id) {
+        const { browseSession: _, ...result } = event;
+        publish(result);
+      }
       return;
     }
     switch (event.type) {
@@ -644,6 +653,11 @@ export function startGateway(
             json(res, 204);
             return;
           }
+          if (ready?.viewOnlyBrowsing === true && browsingCommands.has(String(message.command))) {
+            sendWorker({ ...stationCommand(message), gatewayOrigin: "phone", browseSession: current.id });
+            json(res, 204);
+            return;
+          }
           if (handoff && handoff.owner !== "phone") {
             json(res, 409, { message: "Take station control from the phone to use this feature." });
             return;
@@ -719,7 +733,8 @@ export function startGateway(
   server.requestTimeout = 15_000;
   server.headersTimeout = 10_000;
   const timer = setInterval(() => {
-    if (session && Date.now() - session.seenAt >= 15_000) endSession(session);
+    const sessionTimeout = handoff && handoff.owner !== "phone" ? 30_000 : 15_000;
+    if (session && Date.now() - session.seenAt >= sessionTimeout) endSession(session);
     else publish({ type: "heartbeat" });
     send(desktop, { type: "heartbeat" });
   }, 3000);

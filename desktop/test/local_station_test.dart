@@ -91,7 +91,11 @@ void main() {
       final settings = await event('stationSettings', {
         'command': 'saveStationSettings',
         'settings': {
-          'observer': {'grid': 'DM79MR', 'heightM': 1600},
+          'observer': {
+            'grid': 'DM79MR',
+            'heightM': 1600,
+            'secondGrid': ' fn31pr ',
+          },
           'preferences': {'basemap': 'terrain'},
         },
       });
@@ -155,6 +159,7 @@ void main() {
       await station.start();
       final restored = await ready;
       expect(restored['location']['grid'], 'DM79MR');
+      expect(restored['settings']['observer']['secondGrid'], 'FN31PR');
       expect(restored['settings']['preferences']['basemap'], 'terrain');
       final savedRs44 = (restored['satellites'] as List)
           .cast<StationMessage>()
