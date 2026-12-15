@@ -30,6 +30,7 @@ const commandKeys: Record<string, readonly string[]> = {
   visible: ["group", "source", "minimumElevation", "useRotator", "requestId"],
   upcoming: ["group", "source", "minimumElevation", "useRotator", "requestId"],
   preview: ["group", "source", "minimumElevation", "useRotator", "requestId", "noradId", "startsAt", "presetId"],
+  previewPath: ["group", "source", "minimumElevation", "useRotator", "requestId", "noradId", "startsAt"],
   live: ["group", "source", "minimumElevation", "noradId", "startsAt", "downlinkHz", "presetId",
     "vfo", "splitCat", "txUpdateIntervalSeconds"],
   stop: [],
@@ -37,6 +38,8 @@ const commandKeys: Record<string, readonly string[]> = {
   stopPreview: [],
   calibrateCableWrap: [],
   saveObserver: ["latitudeDeg", "longitudeDeg", "heightM", "grid"],
+  addSatellite: ["target"],
+  saveTransponder: ["noradId", "presetId", "transponder"],
   startHamlib: ["daemon"],
   restartHamlib: ["daemon"],
 };
@@ -83,14 +86,14 @@ function json(res: ServerResponse, status: number, message?: Message) {
   }
 }
 
-async function readMessage(req: IncomingMessage): Promise<Message> {
+async function readMessage(req: IncomingMessage, limit = 8192): Promise<Message> {
   if (!req.headers["content-type"]?.startsWith("application/json")) throw new Error("Expected JSON.");
   let size = 0;
   const chunks: Buffer[] = [];
   for await (const chunk of req) {
     const buffer = chunk as Buffer;
     size += buffer.length;
-    if (size > 8192) throw new Error("Station command exceeds the size limit.");
+    if (size > limit) throw new Error("Station request exceeds the size limit.");
     chunks.push(buffer);
   }
   const message: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
@@ -154,6 +157,7 @@ export function startGateway(
   let voiceSerial = 0;
   let voice: VoiceTransmission | undefined;
   const pttRequests = new Map<string, (error?: string) => void>();
+  const catalogRequests = new Map<string, (event: Message) => void>();
   const handoff = config.desktopToken ? new StationHandoff() : undefined;
   const digest = (value: string) => createHash("sha256").update(value).digest();
   const desktopSecret = config.desktopToken && digest(`Bearer ${config.desktopToken}`);
@@ -331,6 +335,14 @@ export function startGateway(
         if (handoff) publish({ type: "stationObserver", location: event.location,
           observer: (event.settings as Message | undefined)?.observer });
         return;
+      case "savedSatellites":
+        if (ready) ready = { ...ready, satellites: event.satellites, groups: event.groups };
+        send(desktop, event);
+        publish(event);
+        return;
+      case "catalogSyncResult":
+        if (typeof event.syncId === "string") catalogRequests.get(event.syncId)?.(event);
+        return;
       case "hamlibStartup":
         send(desktop, event);
         if (handoff?.owner === "phone") publish({ ...event, logPath: undefined });
@@ -492,6 +504,42 @@ export function startGateway(
     }
     if (!timingSafeEqual(expected, actual)) {
       json(res, 401, { message: "The station pairing code was rejected." });
+      return;
+    }
+    if (req.method === "POST" && route === "/station/catalog") {
+      if (ready?.catalogSync !== true) {
+        json(res, 503, { message: "Catalog sync requires the updated station gateway and engine." });
+        return;
+      }
+      void (async () => {
+        try {
+          const { changes } = await readMessage(req, 256 * 1024);
+          if (!Array.isArray(changes)) throw new Error("Expected satellite catalog changes.");
+          if (catalogRequests.size >= 8) {
+            json(res, 503, { message: "The catalog is busy. Try again shortly." });
+            return;
+          }
+          const syncId = randomBytes(18).toString("base64url");
+          const cleanup = () => {
+            clearTimeout(timeout);
+            catalogRequests.delete(syncId);
+            res.removeListener("close", cleanup);
+          };
+          const timeout = setTimeout(() => {
+            cleanup();
+            json(res, 504, { message: "The catalog sync timed out." });
+          }, 8000);
+          res.once("close", cleanup);
+          catalogRequests.set(syncId, (event) => {
+            cleanup();
+            if (typeof event.message === "string") json(res, 400, { message: event.message });
+            else json(res, 200, { satellites: event.satellites, conflicts: event.conflicts });
+          });
+          sendWorker({ command: "catalogSync", gatewayOrigin: "catalog", syncId, changes });
+        } catch (error) {
+          json(res, 400, { message: error instanceof Error ? error.message : String(error) });
+        }
+      })();
       return;
     }
     if (req.method === "POST" && route === "/station/shutdown") {

@@ -129,4 +129,4 @@ The tests cover Doppler signs, horizon crossings, current visibility, catalog re
 
 ## License
 
-Satellite Station's original code is available under [The Unlicense](UNLICENSE). Third-party components retain their own terms, including the [Inter font license](desktop/assets/fonts/OFL.txt), [Android notices](desktop/android/NOTICE), and [map data attributions](desktop/README.md).
+Satellite Station's original code is available under the [MIT License](LICENSE). Third-party components retain their own terms, including the [Inter font license](desktop/assets/fonts/OFL.txt), [Android notices](desktop/android/NOTICE), and [map data attributions](desktop/README.md).

@@ -12,6 +12,8 @@ export interface TargetProfile {
   uplinkHz?: number;
   downlinkMode?: string;
   uplinkMode?: string;
+  uplinkToneHz?: number;
+  satnogsId?: string;
 }
 
 export interface TrackingProfile extends ObserverProfile, TargetProfile {
@@ -23,9 +25,8 @@ export interface ReplayProfile extends TrackingProfile {
   downlinkHz: number;
 }
 
-interface SavedTarget extends TargetProfile {
+export interface SavedTarget extends TargetProfile {
   noradId: number;
-  downlinkHz: number;
   alternatives?: OperatingPreset[];
 }
 
@@ -208,11 +209,30 @@ export async function readLiveProfile(path: string): Promise<LiveProfile> {
 function radioTarget(target: Record<string, unknown>) {
   return {
     name: text(target.name, "satellite name"),
-    downlinkHz: numberInRange(target.downlinkHz, "downlinkHz", 1000, 100e9),
+    downlinkHz: target.downlinkHz === undefined ? undefined : numberInRange(target.downlinkHz, "downlinkHz", 1000, 100e9),
     uplinkHz: target.uplinkHz === undefined ? undefined : numberInRange(target.uplinkHz, "uplinkHz", 1000, 100e9),
     downlinkMode: target.downlinkMode === undefined ? undefined : text(target.downlinkMode, "downlinkMode"),
     uplinkMode: target.uplinkMode === undefined ? undefined : text(target.uplinkMode, "uplinkMode"),
+    uplinkToneHz: target.uplinkToneHz == null ? undefined :
+      numberInRange(target.uplinkToneHz, "Uplink CTCSS tone (Hz)", 67, 254.1),
+    ...(typeof target.satnogsId === "string" ? { satnogsId: target.satnogsId } : {}),
   };
+}
+
+export function parseSavedSatellite(value: unknown): SavedTarget {
+  const target = record(value, "Satellite");
+  const noradId = parseNoradId(target.noradId);
+  const alternatives = target.alternatives;
+  if (alternatives !== undefined && !Array.isArray(alternatives)) throw new Error("Satellite alternatives must be an array.");
+  const presets = alternatives?.map((value) => {
+    const preset = record(value, "Operating preset");
+    return { id: text(preset.id, "Operating preset ID"), ...radioTarget(preset),
+      downlinkHz: numberInRange(preset.downlinkHz, "downlinkHz", 1000, 100e9) };
+  });
+  if (presets && new Set(presets.map(({ id }) => id)).size !== presets.length) {
+    throw new Error(`Satellite NORAD ${noradId} has duplicate operating preset IDs.`);
+  }
+  return { noradId, ...radioTarget(target), ...(presets?.length ? { alternatives: presets } : {}) };
 }
 
 export function parseLiveProfile(value: unknown): LiveProfile {
@@ -222,19 +242,10 @@ export function parseLiveProfile(value: unknown): LiveProfile {
   const entries = data.satellites ?? [];
   if (!Array.isArray(entries)) throw new Error("Station profile satellites must be an array.");
   for (const entry of entries) {
-    const target = record(entry, "Satellite");
-    const noradId = parseNoradId(target.noradId);
+    const target = parseSavedSatellite(entry);
+    const { noradId } = target;
     if (satellites.has(noradId)) throw new Error(`Station profile lists NORAD ${noradId} more than once.`);
-    const alternatives = target.alternatives;
-    if (alternatives !== undefined && !Array.isArray(alternatives)) throw new Error("Satellite alternatives must be an array.");
-    const presets = alternatives?.map((value) => {
-      const preset = record(value, "Operating preset");
-      return { id: text(preset.id, "Operating preset ID"), ...radioTarget(preset) };
-    });
-    if (presets && new Set(presets.map(({ id }) => id)).size !== presets.length) {
-      throw new Error(`Satellite NORAD ${noradId} has duplicate operating preset IDs.`);
-    }
-    satellites.set(noradId, { noradId, ...radioTarget(target), ...(presets?.length ? { alternatives: presets } : {}) });
+    satellites.set(noradId, target);
   }
   return { observer, satellites, rotator: parseRotator(data.rotator) };
 }

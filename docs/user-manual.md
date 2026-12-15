@@ -63,6 +63,16 @@ When connected, select the model link in the **Radio** or **Antenna rotator** pa
 - Use **Satellite group** to narrow the list. The heard filter uses **Last heard in the last N hours**. AMSAT reports are community observations. A pass prediction describes visibility, and recent reports help you choose a service to try.
 - Hover over a satellite on desktop or press and hold on Android to read its AMSAT comment when available. **Open on AMSAT** opens the linked page.
 
+To import transponder frequencies on desktop or Android, select **Satellites → + → Look up in SatNOGS**. Enter the NORAD catalog ID and choose the voice repeater, linear transponder, beacon, or other service you want. Review both frequencies, their radio modes, and any CTCSS tone before saving. The app uses the center of a catalog frequency range as the starting frequency. Importing for a satellite already in **Saved** adds a selectable **Operating preset** alongside the existing presets. Find catalog IDs and check operating details in the [AMSAT amateur satellite index](https://www.amsat.org/amateur-satellite-index).
+
+Imported records retain their SatNOGS transmitter ID. SatNOGS DB data comes from Libre Space Foundation and is licensed under [CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/). [SatNOGS DB API documentation](https://docs.satnogs.org/projects/satnogs-db/en/latest/api.html)
+
+### Sync the catalog for field use
+
+Update the desktop app, the station gateway, and the Android app to the same release. Connect the Pixel to the station once or reuse its saved pairing. Open **Use this device → Satellites** and wait for **Synced**, or tap **Sync now**. The first sync copies the desktop catalog and merges additions and edits made on the phone. Your field copy is saved on the phone. Changes made offline sync when the app can reach the station again.
+
+Changes to separate presets can merge automatically. If both devices edit the same transponder's radio settings, choose **Review changes** and compare **Phone** and **Desktop** before keeping a version. Catalog sync runs independently of pass tracking and uses the station pairing, so it can run while the desktop has station control. Observer settings and hardware settings stay with their respective devices.
+
 If several services share a satellite, select the right **Operating preset** in Pass controls. For example, choose the ISS voice repeater or its UHF APRS preset according to what you want to receive. Verify the payload schedule and frequencies with the operator.
 
 ### Track a pass
@@ -70,6 +80,8 @@ If several services share a satellite, select the right **Operating preset** in 
 1. Read the selected satellite panel for AOS, LOS, duration, azimuth, elevation, range, and RX/TX Doppler estimates. AOS is acquisition of signal at your configured threshold. LOS is loss of signal at that threshold.
 2. Choose **Track live**. The app joins a pass in progress or waits for acquisition. Receive CAT can tune while the satellite is below the horizon. Rotator motion follows the configured elevation and cable limits.
 3. While a pass runs, you can browse lists and choose the next satellite. The main panel stays with the active pass. Use **Stop pass** to end tracking early.
+
+Live tracking announces acquisition and loss of signal at the configured elevation threshold through the device's speech output. The desktop app or phone running the pass speaks the satellite name. Joining a pass in progress only announces its end. Linux uses Speech Dispatcher when `spd-say` is installed.
 
 ### Check orbital data
 

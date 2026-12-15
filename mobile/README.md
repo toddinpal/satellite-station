@@ -1,6 +1,18 @@
 # Satellite Station for Android
 
-Satellite Station on Android uses the station laptop for local orbit calculations, split Doppler updates, cable-wrap protection, and Digirig capture. The phone sends the same pass controls as the desktop over a pinned HTTPS session. The station allows one paired client at a time. Loss of the session stops the pass.
+Satellite Station on Android offers **Use this device** for portable operation and **Connect to a station** for remote operation.
+
+## Operate from the phone
+
+1. Tap **Use this device**. Open **Station → Station settings → Observer** and enter your location or tap **Use device location**. The phone stores this profile separately from the paired station.
+2. Download Keplerian elements while online. The phone calculates passes, pointing angles, distance, and Doppler. Cached orbital elements can be used offline while their epochs are current. The Basic basemap is bundled. **Preview path** shows the pass on the sky plot and world map. **Demo replay** also works offline.
+3. Connect an FT-991A to the phone with a USB-C host adapter. In **Station**, match the radio’s **031 CAT RATE**, tap **Connect FT-991A**, and allow USB access. The app uses RTS/CTS on the Enhanced USB CAT port. Select VFO A on the radio. In **Pass**, use **Edit transponder** to review or save modes, frequencies, and the uplink CTCSS tone. The bundled ISS voice preset uses [ARISS’s 67 Hz uplink tone](https://www.ariss.org/contact-the-iss.html).
+4. Enable **Receive CAT** and, for a split transponder, **Split CAT**. The phone tunes RX A and TX B, verifies the radio’s actual transmit VFO, and pauses CAT tuning during transmit. **Listen** plays the USB receiver audio. For FM or SSB voice, enable **Phone PTT** before starting **Track live**, then hold **PTT** after AOS and split verification. Release to listen. The app cancels PTT when it loses the audio route, leaves the foreground, or reaches LOS. It sets the FT-991A’s one-minute transmit timer for phone PTT and restores the previous timer and audio routing after release. [Yaesu FT-991A operating manual](https://public2024cf.yaesu.com/downloadFile.cfm?FileCatID=158&FileContentType=application%2Fpdf&FileID=17334&FileName=FT-991A_OM_ENG_EH067M205_2111A-KS-1.pdf)
+5. Pair **RC2500-SPP** in Android Bluetooth settings, then choose **Connect RC2500** in Satellite Station. Verify the physical antenna and cables at the untwisted 0° heading before confirming. The phone uses the measured ±180° cable travel with a five-degree margin. After losing the cable reference, reconfirm it at 0° before pointing. Keep the app in the foreground during hardware tracking. **Return Home after LOS** is available in **Station settings → Tracking**.
+
+## Connect to a station
+
+The gateway uses the station computer for orbital calculations, Hamlib, and receive audio capture. The phone communicates over a pinned HTTPS session. The station allows one paired client at a time. Loss of the session stops the phone's pass.
 
 ## Start the station
 

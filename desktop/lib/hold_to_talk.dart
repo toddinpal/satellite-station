@@ -1,11 +1,11 @@
 import 'dart:async';
 import 'dart:io';
 
-import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'mobile_connection.dart';
+import 'ptt_button.dart';
 
 class HoldToTalk extends StatefulWidget {
   const HoldToTalk({
@@ -42,9 +42,7 @@ class _HoldToTalkState extends State<HoldToTalk> {
   static const _mic = MethodChannel('satellite_station/voice_microphone');
   late final AppLifecycleListener _lifecycle;
   _VoicePress? _press;
-  int? _pointer;
   bool _keyed = false;
-  bool _focused = false;
   bool _disposing = false;
   String? _error;
 
@@ -107,7 +105,6 @@ class _HoldToTalkState extends State<HoldToTalk> {
   }
 
   void _release() {
-    _pointer = null;
     if (_press case final press?) unawaited(_finish(press));
   }
 
@@ -153,80 +150,16 @@ class _HoldToTalkState extends State<HoldToTalk> {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
-    final label = _keyed ? 'Transmitting' : 'Hold PTT';
     return Column(
       mainAxisSize: MainAxisSize.min,
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        Semantics(
-          button: true,
+        PttButton(
           enabled: widget.enabled,
-          label: 'Hold push to talk',
-          value: _keyed ? 'Transmitting' : null,
-          child: Tooltip(
-            message: widget.enabled
-                ? 'Hold the button or Space to transmit.'
-                : widget.disabledReason,
-            child: Focus(
-              canRequestFocus: widget.enabled,
-              onFocusChange: (focused) {
-                if (mounted) setState(() => _focused = focused);
-                if (!focused) _release();
-              },
-              onKeyEvent: (node, event) {
-                if (event.logicalKey != LogicalKeyboardKey.space)
-                  return KeyEventResult.ignored;
-                if (event is KeyDownEvent) _begin();
-                if (event is KeyUpEvent) _release();
-                return KeyEventResult.handled;
-              },
-              child: Listener(
-                behavior: HitTestBehavior.opaque,
-                onPointerDown: (event) {
-                  if (!widget.enabled ||
-                      _press != null ||
-                      event.buttons & kPrimaryButton == 0)
-                    return;
-                  _pointer = event.pointer;
-                  _begin();
-                },
-                onPointerUp: (event) {
-                  if (event.pointer == _pointer) _release();
-                },
-                onPointerCancel: (event) {
-                  if (event.pointer == _pointer) _release();
-                },
-                child: Container(
-                  constraints: const BoxConstraints(minHeight: 48),
-                  padding: const EdgeInsets.symmetric(horizontal: 14),
-                  decoration: BoxDecoration(
-                    color: _keyed ? colors.error : colors.secondaryContainer,
-                    borderRadius: BorderRadius.circular(28),
-                    border: Border.all(
-                      color: _focused ? colors.primary : colors.outline,
-                      width: _focused ? 2 : 1,
-                    ),
-                  ),
-                  child: Align(
-                    widthFactor: 1,
-                    heightFactor: 1,
-                    child: ExcludeSemantics(
-                      child: Text(
-                        label,
-                        style: Theme.of(context).textTheme.labelLarge?.copyWith(
-                          color: _keyed
-                              ? colors.onError
-                              : widget.enabled
-                              ? colors.onSecondaryContainer
-                              : colors.onSurfaceVariant,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-              ),
-            ),
-          ),
+          transmitting: _keyed,
+          disabledReason: widget.disabledReason,
+          onHold: _begin,
+          onRelease: _release,
         ),
         if (_error case final error?)
           Semantics(

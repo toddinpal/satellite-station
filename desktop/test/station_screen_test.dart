@@ -13,11 +13,14 @@ import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:satellite_station/bridge.dart';
 import 'package:satellite_station/city_lights_texture.dart';
+import 'package:satellite_station/field_hardware.dart';
+import 'package:satellite_station/local_station_connection.dart';
 import 'package:satellite_station/main.dart';
 import 'package:satellite_station/round_world_map.dart';
 import 'package:satellite_station/sky_plot.dart';
 import 'package:satellite_station/world_map_layers.dart';
-import 'package:satellite_station/world_plot.dart' show MapProjection, MapView;
+import 'package:satellite_station/world_plot.dart'
+    show Basemap, MapProjection, MapView, WorldPlot;
 
 class TestConnection implements StationConnection {
   TestConnection({
@@ -98,7 +101,187 @@ class TestConnection implements StationConnection {
   Future<void> close() async {}
 }
 
+class _TestFieldConnection extends LocalStationConnection {
+  _TestFieldConnection(this.bridge, {required super.hardware});
+
+  final TestConnection bridge;
+
+  @override
+  Stream<StationMessage> get events => bridge.events;
+
+  @override
+  Future<void> start() => bridge.start();
+
+  @override
+  void send(StationMessage message) => bridge.send(message);
+
+  @override
+  Future<void> close() => hardware.close();
+}
+
 void main() {
+  testWidgets('speaks live pass boundaries and ignores replay and Stop pass', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    const channel = MethodChannel('satellite_station/announcements');
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final spoken = <String>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'speak');
+      spoken.add(call.arguments as String);
+      return null;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final bridge = TestConnection();
+    await tester.pumpWidget(StationApp(connection: bridge));
+    await tester.pumpAndSettle();
+
+    void boundary(String name) =>
+        bridge.show({'type': 'passBoundary', 'boundary': name});
+
+    await tester.tap(find.text('Track live'));
+    await tester.pumpAndSettle();
+    bridge.show({'type': 'phase', 'phase': 'waiting', 'name': 'ISS'});
+    boundary('aos');
+    bridge.show({'type': 'phase', 'phase': 'tracking'});
+    boundary('los');
+    bridge.show({'type': 'done'});
+    await tester.pumpAndSettle();
+    expect(spoken, ['ISS. Acquisition of signal.', 'ISS. Loss of signal.']);
+
+    await tester.tap(find.text('Track live'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Stop pass'));
+    boundary('los');
+    bridge.show({'type': 'done', 'stopped': true});
+    await tester.pumpAndSettle();
+    expect(spoken, hasLength(2));
+
+    await tester.tap(find.text('Demo replay'));
+    await tester.pumpAndSettle();
+    boundary('aos');
+    boundary('los');
+    bridge.show({'type': 'done'});
+    await tester.pumpAndSettle();
+    expect(spoken, hasLength(2));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('standalone phone Station tab connects both direct devices', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(390, 844));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    const channel = MethodChannel('test_field_station_connections');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    final calls = <MethodCall>[];
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      return switch (call.method) {
+        'connectRadio' ||
+        'radioStatus' => {'vfoA': 437801200, 'vfoB': 145989400, 'mode': 'FM'},
+        'pairedBluetooth' => [
+          {'name': 'RC2500-SPP', 'address': 'paired-device'},
+        ],
+        'connectRotator' ||
+        'rotatorPosition' => {'azimuth': 29, 'elevation': 5},
+        _ => null,
+      };
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final connection = _TestFieldConnection(
+      TestConnection(),
+      hardware: FieldHardware(channel: channel),
+    );
+    await tester.pumpWidget(
+      StationApp(
+        connection: connection,
+        remoteActions: const Text('On this device'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byType(NavigationBar),
+        matching: find.text('Station'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Connect FT-991A'));
+    await tester.pumpAndSettle();
+    expect(calls.first.arguments, 38400);
+    expect(find.text('VFO A · 437.801200 MHz · FM'), findsOneWidget);
+    expect(find.text('VFO B · 145.989400 MHz'), findsOneWidget);
+    await tester.tap(find.text('Connect RC2500'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('RC2500-SPP'));
+    await tester.pumpAndSettle();
+    expect(
+      calls.where((call) => call.method == 'connectRotator').single.arguments,
+      'paired-device',
+    );
+    expect(find.text('29° az · 5° el'), findsOneWidget);
+    await tester.pumpWidget(const SizedBox());
+    await tester.pump();
+  });
+
+  testWidgets(
+    'Preview path plots the selected pass without starting tracking',
+    (tester) async {
+      final bridge = TestConnection();
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(1300, 900);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      final preview = find.text('Preview path');
+      expect(
+        tester.getCenter(preview).dy,
+        lessThan(tester.getCenter(find.text('Demo replay')).dy),
+      );
+      await tester.tap(preview);
+      await tester.pump();
+      final request = bridge.sent.last;
+      expect(request['command'], 'previewPath');
+      expect(request['noradId'], 25544);
+      expect(request.containsKey('rig'), isFalse);
+      expect(request.containsKey('rotator'), isFalse);
+      bridge.show({
+        'type': 'previewPath',
+        'requestId': request['requestId'],
+        'pass': {
+          'aosAt': '2026-12-12T16:20:00Z',
+          'losAt': '2026-12-12T16:26:00Z',
+        },
+        'points': [
+          [45, 5, 40, -112],
+          [60, 65, 41, -106],
+          [90, 5, 42, -96],
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('ISS FM voice repeater · Pass path'), findsOneWidget);
+      expect(
+        tester.widgetList<SkyPlot>(find.byType(SkyPlot)).last.trail,
+        hasLength(3),
+      );
+      expect(
+        bridge.sent.where(
+          (message) => ['live', 'replay', 'stop'].contains(message['command']),
+        ),
+        isEmpty,
+      );
+      await tester.tap(find.widgetWithText(TextButton, 'Close'));
+      await tester.pumpAndSettle();
+    },
+  );
+
   testWidgets('phone opens on Pass and keeps station actions across tabs', (
     tester,
   ) async {
@@ -202,6 +385,70 @@ void main() {
       }
     }
   });
+
+  for (final mobile in [false, true]) {
+    testWidgets(
+      'add a receive-only satellite on ${mobile ? 'mobile' : 'desktop'}',
+      (tester) async {
+        final bridge = TestConnection();
+        addTearDown(() => tester.binding.setSurfaceSize(null));
+        await tester.binding.setSurfaceSize(
+          mobile ? const Size(360, 640) : const Size(1280, 840),
+        );
+        await tester.pumpWidget(
+          StationApp(
+            connection: bridge,
+            remoteActions: mobile ? const Text('Remote controls') : null,
+          ),
+        );
+        await tester.pumpAndSettle();
+        if (mobile) {
+          await tester.tap(
+            find.descendant(
+              of: find.byType(NavigationBar),
+              matching: find.text('Satellites'),
+            ),
+          );
+          await tester.pumpAndSettle();
+        }
+        await tester.tap(find.byTooltip('Add satellite'));
+        await tester.pumpAndSettle();
+        await tester.enterText(
+          find.widgetWithText(TextFormField, 'Satellite name'),
+          'Fixture satellite',
+        );
+        final norad = find.widgetWithText(TextFormField, 'NORAD catalog ID');
+        await tester.enterText(norad, '25544');
+        await tester.enterText(
+          find.widgetWithText(TextFormField, 'Receive frequency'),
+          '2400.000001',
+        );
+        await tester.tap(find.text('Save satellite'));
+        await tester.pumpAndSettle();
+        expect(find.text('This satellite is already saved.'), findsOneWidget);
+        await tester.enterText(norad, '900001');
+        await tester.tap(find.text('Save satellite'));
+        await tester.pumpAndSettle();
+        const target = {
+          'noradId': 900001,
+          'name': 'Fixture satellite',
+          'downlinkHz': 2400000001,
+          'downlinkMode': 'FM',
+        };
+        expect(bridge.sent.last, {'command': 'addSatellite', 'target': target});
+        bridge.show({
+          'type': 'savedSatellites',
+          'addedId': 900001,
+          'satellites': [target],
+        });
+        await tester.pumpAndSettle();
+        expect(bridge.sent.last['command'], 'preview');
+        expect(bridge.sent.last['noradId'], 900001);
+        expect(find.text('Fixture satellite saved.'), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   test('round map bundles its shader and world texture', () async {
     TestWidgetsFlutterBinding.ensureInitialized();
@@ -406,6 +653,105 @@ void main() {
         zoom,
       );
       expect((tile - overlay).distance, lessThan(0.00001));
+    }
+  });
+
+  testWidgets('rectangular map pans across the antimeridian at overview zoom', (
+    tester,
+  ) async {
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: Center(
+            child: SizedBox(
+              width: 510,
+              child: WorldPlot(
+                name: 'Test satellite',
+                latitude: 1,
+                longitude: -172,
+                observerLatitude: 0,
+                observerLongitude: -178,
+                layers: const {MapLayer.grid},
+                basemap: Basemap.basic,
+                view: const MapView(),
+                onDisplayChanged: (_, _, _) {},
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final map = find.byType(FlutterMap);
+    final controller = tester.widget<FlutterMap>(map).mapController!;
+    final basemap = find.byWidgetPredicate(
+      (widget) =>
+          widget is Image &&
+          widget.image is AssetImage &&
+          (widget.image as AssetImage).assetName == 'assets/basic-world.png',
+    );
+    expect(basemap, findsOneWidget);
+    final zoom = controller.camera.zoom;
+    expect(controller.move(const LatLng(0, 175), zoom), isTrue);
+    await tester.pumpAndSettle();
+    expect(basemap, findsNWidgets(2));
+    expect(find.byTooltip('Observer · 0.00° N, 178.00° W'), findsOneWidget);
+
+    final gesture = await tester.startGesture(tester.getCenter(map));
+    await gesture.moveBy(const Offset(-55, 0));
+    await tester.pump(const Duration(milliseconds: 300));
+    await gesture.up();
+    await tester.pumpAndSettle();
+    final longitude = (controller.camera.center.longitude + 180) % 360 - 180;
+    expect(longitude, inInclusiveRange(-180, -125));
+    expect(controller.camera.zoom, zoom);
+    expect(basemap, findsNWidgets(2));
+    expect(find.byTooltip('Observer · 0.00° N, 178.00° W'), findsOneWidget);
+
+    expect(controller.move(const LatLng(0, -175), zoom), isTrue);
+    await tester.pumpAndSettle();
+    await tester.sendEventToBinding(
+      PointerScrollEvent(
+        position: tester.getCenter(map),
+        scrollDelta: const Offset(-55, 0),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final afterScroll = (controller.camera.center.longitude + 180) % 360 - 180;
+    expect(afterScroll, inInclusiveRange(125, 180));
+    expect(controller.camera.zoom, zoom);
+  });
+
+  test('ground track connects across both antimeridian copies', () async {
+    for (final left in [-16.0, 344.0]) {
+      final recorder = PictureRecorder();
+      const size = Size(32, 20);
+      WorldMapLayers(
+        layers: const {},
+        satellite: null,
+        heightKm: null,
+        sun: null,
+        track: const [
+          [0, 176],
+          [0, -176],
+        ],
+        worldWidth: 360,
+        visible: Offset(left, 170) & size,
+        view: const MapView(),
+      ).paint(Canvas(recorder), size);
+      final picture = recorder.endRecording();
+      final image = await picture.toImage(32, 20);
+      try {
+        final pixels = (await image.toByteData(
+          format: ImageByteFormat.rawRgba,
+        ))!;
+        for (final x in [14, 15, 16, 17]) {
+          expect(pixels.getUint8((10 * 32 + x) * 4 + 3), greaterThan(0));
+        }
+      } finally {
+        image.dispose();
+        picture.dispose();
+      }
     }
   });
   testWidgets('restores world map settings and saves layer toggles', (
@@ -808,7 +1154,7 @@ void main() {
   );
 
   testWidgets(
-    'phone saves its device location to the shared station on Apply',
+    'phone saves device coordinates and altitude to the shared station on Apply',
     (tester) async {
       await tester.binding.setSurfaceSize(const Size(390, 844));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -823,6 +1169,8 @@ void main() {
             'latitude': 40.123456,
             'longitude': -105.654321,
             'accuracy': 12.0,
+            'altitude': 1643.7,
+            'altitude_accuracy': 15.0,
           },
           _ => throw UnsupportedError(call.method),
         },
@@ -854,6 +1202,8 @@ void main() {
       await tester.tap(find.text('Use device location'));
       await tester.pumpAndSettle();
       expect(find.text('40.123456'), findsOneWidget);
+      expect(find.text('1644'), findsOneWidget);
+      expect(find.textContaining('Device altitude · ±15 m'), findsOneWidget);
       expect(find.text('Maidenhead grid · DN70EC'), findsOneWidget);
       expect(
         bridge.sent.where((event) => event['command'] == 'saveObserver'),
@@ -864,7 +1214,7 @@ void main() {
       const observer = {
         'latitudeDeg': 40.123456,
         'longitudeDeg': -105.654321,
-        'heightM': 1600,
+        'heightM': 1644,
       };
       expect(bridge.sent.last, {'command': 'saveObserver', ...observer});
       bridge.show({
@@ -948,6 +1298,11 @@ void main() {
         'txHz': 145989000,
       });
       await tester.pumpAndSettle();
+      final beforeSavedSelection = bridge.sent.length;
+      await tester.tap(find.text('SO-50 FM'));
+      await tester.pumpAndSettle();
+      expect(bridge.sent, hasLength(beforeSavedSelection));
+      expect(find.text('After this pass · SO-50 FM'), findsOneWidget);
       await tester.tap(find.text('Visible now'));
       await tester.pumpAndSettle();
       expect(bridge.sent.last['command'], 'visible');
@@ -979,7 +1334,7 @@ void main() {
       await tester.tap(find.text('AO-7 Mode B'));
       await tester.pumpAndSettle();
       expect(bridge.sent, hasLength(commandsBeforeSelection));
-      expect(find.text('Next selection · AO-7 Mode B'), findsOneWidget);
+      expect(find.text('After this pass · AO-7 Mode B'), findsOneWidget);
       expect(find.text('ISS FM voice repeater'), findsOneWidget);
       final currentEpoch = find.text(
         'Keps · CelesTrak · Epoch 2026-12-11 16:15:22 UTC',
@@ -1303,6 +1658,10 @@ void main() {
     );
     expect(find.text('AMSAT · Heard'), findsOneWidget);
     expect(issModes, findsOneWidget);
+    final modeSpans =
+        (tester.widget<Text>(issModes).textSpan! as TextSpan).children!;
+    expect((modeSpans[0] as TextSpan).style!.color, const Color(0xFF8BE3A2));
+    expect((modeSpans[2] as TextSpan).style!.color, const Color(0xFFFF8A88));
     expect(find.text('AMSAT · No report in 24 h'), findsOneWidget);
 
     await tester.tap(find.text('SO-50 FM'));
@@ -1560,6 +1919,17 @@ void main() {
       final antenna = find.text('Antenna position · 45.0° az, 20.0° el');
       expect(antenna, findsOneWidget);
       expect(tester.getTopLeft(antenna).dx, tester.getTopLeft(heading).dx);
+      bridge.show({...position, 'model': 'GS-232B', 'modelId': 603});
+      await tester.pumpAndSettle();
+      final model = find.text('GS-232B · Model 603');
+      expect(tester.widget<Text>(model).style?.decoration, isNull);
+      await tester.longPress(model);
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Open rotctld settings'));
+      await tester.pumpAndSettle();
+      expect(find.text('rotctld Hamlib model ID'), findsOneWidget);
+      await tester.tap(find.text('Cancel'));
+      await tester.pumpAndSettle();
       final homeButton = find.widgetWithText(TextButton, 'Return Home');
       expect(tester.widget<TextButton>(homeButton).onPressed, isNotNull);
       await tester.tap(homeButton);
@@ -2220,8 +2590,14 @@ void main() {
         matching: find.byType(Wrap),
       ),
     );
-    expect((summary.children[2] as Text).data, startsWith('AOS in '));
-    expect((summary.children[3] as Text).data, 'Duration 8m 0s');
+    final labels = summary.children.cast<Text>();
+    expect(labels[0].data, startsWith('AOS in '));
+    expect(labels[1].data, 'Duration 8m 0s');
+    expect(labels[2].data, startsWith('AOS '));
+    expect(labels[3].data, startsWith('LOS '));
+    expect(labels[0].style!.color, const Color(0xFF8BE3A2));
+    expect(labels[2].style!.color, const Color(0xFF8BE3A2));
+    expect(labels[3].style!.color, const Color(0xFFFF8A88));
     expect(find.text('Local time'), findsNothing);
     expect(
       titles.last,

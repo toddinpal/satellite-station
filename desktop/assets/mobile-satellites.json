@@ -1,0 +1,79 @@
+{
+  "observer": {
+    "latitudeDeg": 39.7392,
+    "longitudeDeg": -104.9903,
+    "heightM": 1609
+  },
+  "rotator": {
+    "minAzimuthDeg": 0,
+    "maxAzimuthDeg": 360,
+    "minElevationDeg": 0,
+    "maxElevationDeg": 90,
+    "minMoveDeg": 0.5
+  },
+  "satellites": [
+    {
+      "noradId": 25544,
+      "name": "ISS FM voice repeater",
+      "downlinkHz": 437800000,
+      "uplinkHz": 145990000,
+      "uplinkToneHz": 67.0,
+      "downlinkMode": "FM",
+      "uplinkMode": "FM",
+      "alternatives": [
+        {
+          "id": "aprs-vhf",
+          "name": "ISS APRS VHF",
+          "downlinkHz": 145825000,
+          "uplinkHz": 145825000,
+          "downlinkMode": "DATA-FM",
+          "uplinkMode": "DATA-FM"
+        },
+        {
+          "id": "aprs-uhf",
+          "name": "ISS APRS UHF",
+          "downlinkHz": 437825000,
+          "uplinkHz": 437825000,
+          "downlinkMode": "DATA-FM",
+          "uplinkMode": "DATA-FM"
+        }
+      ]
+    },
+    {
+      "noradId": 44909,
+      "name": "RS-44 linear USB center",
+      "downlinkHz": 435640000,
+      "uplinkHz": 145965000,
+      "downlinkMode": "USB",
+      "uplinkMode": "LSB"
+    },
+    {
+      "noradId": 59112,
+      "name": "SONATE-2 APRS",
+      "downlinkHz": 145825000,
+      "uplinkHz": 145825000,
+      "downlinkMode": "DATA-FM",
+      "uplinkMode": "DATA-FM",
+      "alternatives": [
+        {
+          "id": "cw-beacon",
+          "name": "SONATE-2 CW beacon",
+          "downlinkHz": 145840000,
+          "downlinkMode": "CW"
+        },
+        {
+          "id": "sstv",
+          "name": "SONATE-2 SSTV",
+          "downlinkHz": 145880000,
+          "downlinkMode": "FM"
+        },
+        {
+          "id": "gmsk-telemetry",
+          "name": "SONATE-2 9k6 GMSK telemetry",
+          "downlinkHz": 437025000,
+          "downlinkMode": "GMSK"
+        }
+      ]
+    }
+  ]
+}

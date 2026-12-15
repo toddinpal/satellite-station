@@ -90,6 +90,34 @@ class StationPairing {
     if (session != null) request.headers.set('X-Station-Session', session);
     return request;
   }
+
+  Future<StationMessage> exchangeCatalog(List<StationMessage> changes) async {
+    final client = openClient();
+    const deadline = Duration(seconds: 10);
+    try {
+      final call = await request(
+        client,
+        'POST',
+        '/station/catalog',
+      ).timeout(deadline);
+      call.headers.contentType = ContentType.json;
+      call.write(jsonEncode({'changes': changes}));
+      final reply = await call.close().timeout(deadline);
+      if (reply.statusCode == HttpStatus.notFound ||
+          reply.statusCode == HttpStatus.conflict) {
+        throw const HttpException(
+          'Update the station gateway to use catalog sync.',
+        );
+      }
+      if (reply.statusCode != HttpStatus.ok) {
+        throw HttpException(await stationResponseError(reply));
+      }
+      final body = await reply.transform(utf8.decoder).join().timeout(deadline);
+      return jsonDecode(body) as StationMessage;
+    } finally {
+      client.close(force: true);
+    }
+  }
 }
 
 Future<String> stationResponseError(HttpClientResponse response) async {

@@ -65,11 +65,18 @@ export async function requirePttDisabled(endpoint: HamlibEndpoint): Promise<void
 export async function requirePttMode(endpoint: HamlibEndpoint, mode: "None" | "Rig"): Promise<void> {
   const connection = await HamlibConnection.connect(endpoint, "rigctld");
   try {
-    const reply = await connection.extended("\\dump_caps", 64 * 1024);
-    if (reply.at(-1) !== "RPRT 0" ||
-        !reply.some((line) => line.split(":")[0] === "PTT type" && line.split(":")[1]?.trim().toLowerCase() === mode.toLowerCase())) {
-      throw new Error("Mobile CAT requires rigctld to report PTT type " + mode + ".");
+    const configured = await connection.extended("\\get_conf ptt_type");
+    const expected = mode.toLowerCase();
+    if (configured.at(-1) === "RPRT 0") {
+      const values = configured.flatMap((line) => /^ptt_type\s*=\s*(\S+)$/i.exec(line)?.[1] ?? []);
+      if (values.length === 1 && values[0].toLowerCase() === expected) return;
+    } else if (configured.at(-1) === "RPRT -4" || configured.at(-1) === "RPRT -11") {
+      // Older daemons may expose an exact mode only through the capability report.
+      const caps = await connection.extended("\\dump_caps", 64 * 1024);
+      const values = caps.flatMap((line) => /^PTT type:\s*(\S+)$/i.exec(line)?.[1] ?? []);
+      if (caps.at(-1) === "RPRT 0" && values.length === 1 && values[0].toLowerCase() === expected) return;
     }
+    throw new Error("Mobile CAT requires rigctld to report PTT type " + mode + ".");
   } finally {
     connection.close();
   }

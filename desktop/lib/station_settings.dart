@@ -45,6 +45,7 @@ class StationSettingsDialog extends StatefulWidget {
     this.configureDaemon,
     this.remoteHardware = false,
     this.remoteObserver = false,
+    this.standalone = false,
     this.canRestartHamlib = false,
   });
 
@@ -54,6 +55,7 @@ class StationSettingsDialog extends StatefulWidget {
   final String? configureDaemon;
   final bool remoteHardware;
   final bool remoteObserver;
+  final bool standalone;
   final bool canRestartHamlib;
 
   @override
@@ -61,6 +63,8 @@ class StationSettingsDialog extends StatefulWidget {
 }
 
 class _StationSettingsDialogState extends State<StationSettingsDialog> {
+  static const _minimumAltitudeM = -500.0;
+  static const _maximumAltitudeM = 9000.0;
   final _forms = List.generate(4, (_) => GlobalKey<FormState>());
   final _rigctldHeading = GlobalKey();
   final _rotctldHeading = GlobalKey();
@@ -213,6 +217,12 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
       final position = await _readDeviceLocation();
       final latitude = position.latitude;
       final longitude = position.longitude;
+      final altitude = position.altitude;
+      final hasAltitude =
+          position.hasAltitude &&
+          altitude.isFinite &&
+          altitude >= _minimumAltitudeM &&
+          altitude <= _maximumAltitudeM;
       if (!latitude.isFinite ||
           !longitude.isFinite ||
           latitude.abs() > 90 ||
@@ -223,12 +233,23 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
       setState(() {
         _observer['latitudeDeg'] = double.parse(latitude.toStringAsFixed(6));
         _observer['longitudeDeg'] = double.parse(longitude.toStringAsFixed(6));
+        if (hasAltitude) _observer['heightM'] = altitude.round();
         _locationRevision++;
         _gridEntry = false;
         final accuracy = position.accuracy;
-        _locationMessage = accuracy.isFinite && accuracy >= 1
+        final coordinates = accuracy.isFinite && accuracy >= 1
             ? 'Device location · ±${accuracy.round()} m'
             : 'Device location received';
+        final verticalAccuracy = position.altitudeAccuracy;
+        final altitudeLabel =
+            position.hasAltitudeAccuracy &&
+                verticalAccuracy.isFinite &&
+                verticalAccuracy >= 1
+            ? 'Device altitude · ±${verticalAccuracy.round()} m'
+            : 'Device altitude received';
+        _locationMessage = hasAltitude
+            ? '$coordinates\n$altitudeLabel'
+            : coordinates;
       });
     } on Object catch (error) {
       if (!mounted) return;
@@ -283,6 +304,7 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
     if (!_gridEntry) _observer.remove('grid');
     final sendObserver =
         !widget.remote ||
+        widget.standalone ||
         (widget.remoteObserver &&
             !mapEquals(_observer, _copy(widget.current, 'observer')));
     Navigator.pop(context, <String, dynamic>{
@@ -609,10 +631,11 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                           'single': 'Single VFO with Prepare TX (FT-817ND)',
                         },
                       ),
-                    _choice('vfo', 'Receive VFO', 'VFOA', {
-                      for (final vfo in ['VFOA', 'VFOB', 'RX', 'Main', 'Sub'])
-                        vfo: vfo,
-                    }),
+                    if (!widget.standalone)
+                      _choice('vfo', 'Receive VFO', 'VFOA', {
+                        for (final vfo in ['VFOA', 'VFOB', 'RX', 'Main', 'Sub'])
+                          vfo: vfo,
+                      }),
                     if (remote || _preferences['catMode'] == 'split')
                       _number(
                         _preferences,
@@ -633,9 +656,17 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                       89.9,
                       unit: '°',
                     ),
+                    if (widget.standalone)
+                      SwitchListTile.adaptive(
+                        contentPadding: EdgeInsets.zero,
+                        title: const Text('Return Home after LOS'),
+                        value: _preferences['homeAfterPass'] == true,
+                        onChanged: (on) =>
+                            setState(() => _preferences['homeAfterPass'] = on),
+                      ),
                     KeplerianSourcesEditor(
                       preferences: _preferences,
-                      allowEditing: !remote,
+                      allowEditing: !remote || widget.standalone,
                       onChanged: () => setState(() {}),
                     ),
                     _choice('plot', 'Default plot', 'sky', const {
@@ -781,11 +812,12 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                       _number(
                         _observer,
                         'heightM',
-                        'Height above sea level',
+                        'Observer altitude',
                         null,
-                        -500,
-                        9000,
+                        _minimumAltitudeM,
+                        _maximumAltitudeM,
                         unit: 'm',
+                        fieldKey: ValueKey(('heightM', _locationRevision)),
                       ),
                     ]),
                   if (!remote) ...[

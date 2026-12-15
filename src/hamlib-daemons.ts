@@ -85,8 +85,10 @@ export async function startHamlibDaemon(
   ];
   if (kind === "rigctld") {
     const ptt = settings.catPtt ? "RIG" : "NONE";
+    // The FT-991A backend uses hardware handshaking, which manages RTS.
+    const serialFlow = settings.model === 1035 ? "serial_handshake=Hardware" : "rts_state=OFF";
     args.push("--vfo", "-P", ptt, "-C",
-      `ptt_type=${settings.catPtt ? "RIG" : "None"},rts_state=OFF,dtr_state=OFF,timeout=850,retry=0,timeout_retry=0`);
+      `ptt_type=${settings.catPtt ? "RIG" : "None"},${serialFlow},dtr_state=OFF,timeout=850,retry=0,timeout_retry=0`);
   } else {
     args.push("-C", "timeout=1500,retry=0");
   }

@@ -10,6 +10,93 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { readCablePosition, writeCablePosition } from "../dist/cable-state.js";
 import { readLiveProfile } from "../dist/profile.js";
+import { saveStationTransponder, syncStationCatalog } from "../dist/station-settings.js";
+
+test("catalog sync preserves the station settings and reconciles presets by ID", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "satellite-catalog-sync-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const path = join(folder, "fixture.json");
+  const source = JSON.parse(await readFile("profiles/station-example.json", "utf8"));
+  const base = { noradId: 900001, name: "Fixture", downlinkHz: 437000000, downlinkMode: "FM" };
+  source.satellites = [base];
+  await writeFile(path, JSON.stringify(source));
+  const desktop = await saveStationTransponder(path, base.noradId, undefined, { downlinkHz: 437100000 });
+  const beacon = { id: "satnogs-fixture", name: "Fixture beacon", downlinkHz: 437200000, downlinkMode: "CW" };
+  const other = { noradId: 900002, name: "Field-only satellite" };
+  const changes = [
+    { noradId: base.noradId, before: base, after: { ...base, alternatives: [beacon] } },
+    { noradId: other.noradId, before: null, after: other },
+  ];
+  const merged = await syncStationCatalog(path, changes);
+  assert.deepEqual(merged.conflicts, []);
+  assert.equal(merged.satellites.get(base.noradId).downlinkHz, desktop.downlinkHz);
+  assert.equal(merged.satellites.get(base.noradId).alternatives[0].id, beacon.id);
+  assert.equal(merged.satellites.get(other.noradId).name, other.name);
+  assert.equal((await syncStationCatalog(path, changes)).changed, false);
+  const unresolved = await syncStationCatalog(path, [
+    { noradId: base.noradId, before: base, after: { ...base, downlinkHz: 437300000 } },
+  ]);
+  assert.deepEqual(unresolved.conflicts, [base.noradId]);
+  assert.equal(unresolved.satellites.get(base.noradId).downlinkHz, desktop.downlinkHz);
+  const restored = JSON.parse(await readFile(path, "utf8"));
+  assert.deepEqual({ ...restored, satellites: source.satellites }, source);
+});
+
+test("desktop adds transponders during replay and preserves the station profile", { timeout: 8000 }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "satellite-add-target-"));
+  const stationFile = join(folder, "fixture.json");
+  const initial = JSON.parse(await readFile("profiles/station-example.json", "utf8"));
+  await writeFile(stationFile, JSON.stringify(initial));
+  const child = spawn(process.execPath, ["dist/desktop.js", stationFile], { stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(child, "close");
+  t.after(async () => {
+    if (child.exitCode === null) child.kill();
+    await exited;
+    await rm(folder, { recursive: true, force: true });
+  });
+  const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
+  async function waitFor(type) {
+    for (;;) {
+      const { value, done } = await lines.next();
+      assert.equal(done, false);
+      const event = JSON.parse(value);
+      if (event.type === type) return event;
+      assert.notEqual(event.type, "error", event.message);
+    }
+  }
+  const send = (message) => child.stdin.write(JSON.stringify(message) + "\n");
+  await waitFor("ready");
+  send({ command: "replay" });
+  await waitFor("sample");
+  const target = { noradId: 900001, name: "Fixture satellite FM", downlinkHz: 2400000000,
+    downlinkMode: "FM", uplinkHz: 145000000, uplinkMode: "FM", uplinkToneHz: 88.5 };
+  send({ command: "addSatellite", target });
+  const saved = await waitFor("savedSatellites");
+  assert.equal(saved.addedId, target.noradId);
+  assert.deepEqual(saved.satellites.at(-1), target);
+  assert.ok(saved.groups.find((group) => group.id === "fm").savedIds.includes(target.noradId));
+  await waitFor("sample");
+  send({ command: "addSatellite", target: { ...target, downlinkHz: 436000000 } });
+  assert.match((await waitFor("error")).message, /already in Saved/);
+  const catalog = { ...target, name: "Fixture CW beacon", downlinkHz: 436000000, downlinkMode: "CW",
+    uplinkHz: undefined, uplinkMode: undefined, uplinkToneHz: undefined, satnogsId: "mock-beacon" };
+  send({ command: "addSatellite", target: catalog });
+  const updated = await waitFor("savedSatellites");
+  assert.equal(updated.addedPresetId, "satnogs-mock-beacon");
+  assert.equal(updated.satellites.at(-1).downlinkHz, target.downlinkHz);
+  send({ command: "addSatellite", target: catalog });
+  assert.match((await waitFor("error")).message, /transmitter is already saved/);
+  send({ command: "stop" });
+  assert.equal((await waitFor("done")).stopped, true);
+  const { noradId: _, ...beacon } = JSON.parse(JSON.stringify(catalog));
+  const stored = { ...target, alternatives: [{ id: "satnogs-mock-beacon", ...beacon }] };
+  assert.deepEqual(JSON.parse(await readFile(stationFile, "utf8")), {
+    ...initial, satellites: [...initial.satellites, stored],
+  });
+  assert.deepEqual(JSON.parse(JSON.stringify((await readLiveProfile(stationFile)).satellites.get(target.noradId))), stored);
+  child.stdin.end();
+  assert.equal((await exited)[0], 0);
+});
 
 test("the shared engine persists only the phone's observer update", { timeout: 6000 }, async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "satellite-field-observer-"));
@@ -378,6 +465,14 @@ test("desktop previews upcoming satellites below the horizon", { timeout: 7500 }
   assert.equal(packet.requestId, 5);
   assert.equal(packet.downlinkMode, "DATA-FM");
   assert.equal(packet.rxHz - packet.rxDopplerHz, 437825000);
+  child.stdin.write(JSON.stringify({ command: "previewPath", noradId: 25544, requestId: 6,
+    startsAt: first.pass.aosAt, rig: "127.0.0.1:1", rotator: "127.0.0.1:1" }) + "\n");
+  const path = await next();
+  assert.equal(path.type, "previewPath");
+  assert.equal(path.requestId, 6);
+  assert.deepEqual(path.pass, first.pass);
+  assert.ok(path.points.length >= 2 && path.points.length <= 121);
+  assert.ok(path.points.every((point) => point.length === 4 && point.every(Number.isFinite)));
   child.stdin.end('{"command":"stopPreview"}\n');
   assert.equal((await exited)[0], 0);
 });
@@ -709,6 +804,8 @@ test("desktop Return Home at LOS stops tracking before homing and respects Stop 
       child.stdin.end();
       assert.equal((await exited)[0], 0);
       assert.equal(events.at(-1).stopped, stopEarly);
+      assert.deepEqual(events.filter((event) => event.type === "passBoundary")
+        .map((event) => event.boundary), stopEarly ? [] : ["los"]);
       assert.equal(events.some((event) => event.type === "rotatorHoming"), !stopEarly);
       assert.ok(operations[0].startsWith("P "));
       if (stopEarly) assert.equal(operations.includes("P 0 0"), false);

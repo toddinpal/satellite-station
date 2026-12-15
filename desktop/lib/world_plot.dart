@@ -1,5 +1,7 @@
 import 'dart:math' as math;
 
+import 'package:flutter/gestures.dart'
+    show GestureBinding, PointerScrollEvent, PointerSignalEvent;
 import 'package:flutter_map/flutter_map.dart';
 import 'package:latlong2/latlong.dart';
 import 'package:material_ui/material_ui.dart';
@@ -21,10 +23,6 @@ export 'world_map_layers.dart' show MapLayer;
 const _tileUrl = String.fromEnvironment(
   'SATELLITE_MAP_TILES',
   defaultValue: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-);
-final _worldBounds = LatLngBounds(
-  const LatLng(-mercatorLimit, -180),
-  const LatLng(mercatorLimit, 180),
 );
 
 class WorldPlot extends StatefulWidget {
@@ -69,6 +67,27 @@ class WorldPlot extends StatefulWidget {
 
 class _WorldPlotState extends State<WorldPlot> {
   final _map = MapController();
+
+  void _panRectangularMap(Offset offset) {
+    final camera = _map.camera;
+    final point = camera.projectAtZoom(camera.center) + offset;
+    final worldWidth = camera.getWorldWidthAtZoom();
+    _map.move(
+      camera.unprojectAtZoom(Offset(point.dx % worldWidth, point.dy)),
+      camera.zoom,
+    );
+  }
+
+  void _onRectangularMapScroll(PointerSignalEvent event) {
+    if (event is PointerScrollEvent &&
+        event.scrollDelta.dx != 0 &&
+        event.scrollDelta.dy == 0) {
+      GestureBinding.instance.pointerSignalResolver.register(
+        event,
+        (_) => _panRectangularMap(event.scrollDelta),
+      );
+    }
+  }
 
   @override
   void dispose() {
@@ -198,7 +217,7 @@ class _WorldPlotState extends State<WorldPlot> {
                             math.log(constraints.maxWidth / 256) / math.ln2 +
                             1e-8;
                         final maximum = overview + math.log(12) / math.ln2;
-                        return FlutterMap(
+                        final map = FlutterMap(
                           mapController: _map,
                           options: MapOptions(
                             initialCenter: terrain && observer != null
@@ -210,30 +229,24 @@ class _WorldPlotState extends State<WorldPlot> {
                             minZoom: overview,
                             maxZoom: maximum,
                             backgroundColor: const Color(0xFF24364A),
-                            cameraConstraint: CameraConstraint.contain(
-                              bounds: _worldBounds,
-                            ),
+                            cameraConstraint:
+                                const CameraConstraint.containLatitude(
+                                  -mercatorLimit,
+                                  mercatorLimit,
+                                ),
                             interactionOptions: const InteractionOptions(
                               flags:
                                   InteractiveFlag.all & ~InteractiveFlag.rotate,
                             ),
                           ),
                           children: [
-                            OverlayImageLayer(
-                              overlayImages: [
-                                OverlayImage(
-                                  bounds: _worldBounds,
-                                  imageProvider: AssetImage(
-                                    switch (widget.basemap) {
-                                      Basemap.terrain =>
-                                        'assets/terrain-world.jpg',
-                                      Basemap.basic => 'assets/basic-world.png',
-                                      Basemap.openStreetMap =>
-                                        'assets/political-world-mercator.png',
-                                    },
-                                  ),
-                                ),
-                              ],
+                            _WorldBasemap(
+                              asset: switch (widget.basemap) {
+                                Basemap.terrain => 'assets/terrain-world.jpg',
+                                Basemap.basic => 'assets/basic-world.png',
+                                Basemap.openStreetMap =>
+                                  'assets/political-world-mercator.png',
+                              },
                             ),
                             if (bundled) ...[
                               if (widget.view.details.contains(
@@ -242,9 +255,18 @@ class _WorldPlotState extends State<WorldPlot> {
                                 Builder(
                                   builder: (context) {
                                     final camera = MapCamera.of(context);
+                                    final worldWidth = camera
+                                        .getWorldWidthAtZoom();
                                     return BasicMapLabels(
                                       zoom: camera.zoom,
-                                      project: camera.getOffsetFromOrigin,
+                                      project: (point) {
+                                        final pixel = camera
+                                            .getOffsetFromOrigin(point);
+                                        return Offset(
+                                          pixel.dx % worldWidth,
+                                          pixel.dy,
+                                        );
+                                      },
                                     );
                                   },
                                 ),
@@ -358,18 +380,17 @@ class _WorldPlotState extends State<WorldPlot> {
                                         const LatLng(0, 0),
                                         overview,
                                       ),
-                                      onPan: (offset) => _map.move(
-                                        camera.screenOffsetToLatLng(
-                                          camera.nonRotatedSize.center(offset),
-                                        ),
-                                        camera.zoom,
-                                      ),
+                                      onPan: _panRectangularMap,
                                     );
                                   },
                                 ),
                               ),
                             ),
                           ],
+                        );
+                        return Listener(
+                          onPointerSignal: _onRectangularMapScroll,
+                          child: map,
                         );
                       },
                     ),
@@ -473,6 +494,34 @@ class _WorldPlotState extends State<WorldPlot> {
       comment: comment,
     ),
   );
+}
+
+class _WorldBasemap extends StatelessWidget {
+  const _WorldBasemap({required this.asset});
+
+  final String asset;
+
+  @override
+  Widget build(BuildContext context) {
+    final camera = MapCamera.of(context);
+    final width = camera.getWorldWidthAtZoom();
+    final origin = camera.pixelOrigin;
+    return IgnorePointer(
+      child: Stack(
+        fit: StackFit.expand,
+        children: [
+          for (final left in visibleWorldOffsets(origin & camera.size, width))
+            Positioned(
+              left: left - origin.dx,
+              top: -origin.dy,
+              width: width,
+              height: width,
+              child: Image.asset(asset, fit: BoxFit.fill),
+            ),
+        ],
+      ),
+    );
+  }
 }
 
 class _MapMenuLabel extends StatelessWidget {

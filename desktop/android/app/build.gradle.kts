@@ -47,3 +47,23 @@ kotlin {
 flutter {
     source = "../.."
 }
+
+abstract class ProjectLicenseAssets : DefaultTask() {
+    @get:InputFile
+    abstract val license: RegularFileProperty
+
+    @get:OutputDirectory
+    abstract val outputDirectory: DirectoryProperty
+
+    @TaskAction
+    fun copyLicense() {
+        license.get().asFile.copyTo(outputDirectory.file("LICENSE").get().asFile, overwrite = true)
+    }
+}
+
+androidComponents.onVariants { variant ->
+    val copyLicense = tasks.register<ProjectLicenseAssets>("copy${variant.name.replaceFirstChar { it.uppercase() }}ProjectLicense") {
+        license.set(rootProject.layout.projectDirectory.file("../../LICENSE"))
+    }
+    variant.sources.assets?.addGeneratedSourceDirectory(copyLicense, ProjectLicenseAssets::outputDirectory)
+}

@@ -18,7 +18,7 @@ mkdirSync(out, { recursive: true });
 mkdirSync(stage);
 const copy = (source, target) => cpSync(source, target, { recursive: true, verbatimSymlinks: true });
 
-for (const file of ["package.json", "package-lock.json", "UNLICENSE", "dist", "profiles", "README.md", "docs"]) {
+for (const file of ["package.json", "package-lock.json", "LICENSE", "dist", "profiles", "README.md", "docs"]) {
   copy(join(root, file), join(stage, file));
 }
 copy(join(root, "desktop", "README.md"), join(stage, "Desktop-README.md"));

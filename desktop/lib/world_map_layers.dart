@@ -21,6 +21,14 @@ Offset projectWorld(WorldPoint point, Size size) => Offset(
   _worldY(point.lat) * size.height,
 );
 
+Iterable<double> visibleWorldOffsets(Rect visible, double worldWidth) sync* {
+  final first = (visible.left / worldWidth).floor();
+  final end = (visible.right / worldWidth).ceil();
+  for (var world = first; world < end; world++) {
+    yield world * worldWidth;
+  }
+}
+
 double _worldY(double latitude) {
   final sine = math.sin(
     _radians(latitude.clamp(-mercatorLimit, mercatorLimit)),
@@ -62,8 +70,20 @@ class WorldMapLayers extends CustomPainter {
   void paint(Canvas canvas, Size viewportSize) {
     canvas.save();
     canvas.clipRect(Offset.zero & viewportSize);
-    canvas.translate(-visible.left, -visible.top);
     final size = Size.square(worldWidth);
+    final bounds = Offset.zero & size;
+    for (final left in visibleWorldOffsets(visible, worldWidth)) {
+      final worldVisible = visible.shift(Offset(-left, 0)).intersect(bounds);
+      canvas.save();
+      canvas.translate(left - visible.left, -visible.top);
+      canvas.clipRect(bounds, doAntiAlias: false);
+      _paintWorld(canvas, size, worldVisible);
+      canvas.restore();
+    }
+    canvas.restore();
+  }
+
+  void _paintWorld(Canvas canvas, Size size, Rect worldVisible) {
     final shadeNight = layers.contains(MapLayer.daylight);
     final lights =
         layers.contains(MapLayer.cityLights) && view.cityLightIntensity > 0
@@ -80,10 +100,11 @@ class WorldMapLayers extends CustomPainter {
             ? const Color(0xFF101729).withValues(alpha: view.nightOpacity)
             : null,
         shadeNight && !terrain ? const Color(0xAAFFDA8E) : null,
+        worldVisible,
         illumination: lights,
       );
     }
-    if (layers.contains(MapLayer.grid)) _drawGrid(canvas, size);
+    if (layers.contains(MapLayer.grid)) _drawGrid(canvas, size, worldVisible);
     if (layers.contains(MapLayer.footprint) &&
         satellite != null &&
         heightKm != null &&
@@ -97,10 +118,10 @@ class WorldMapLayers extends CustomPainter {
         radius,
         const Color(0x3355E4D8),
         const Color(0xFF67EFDF),
+        worldVisible,
       );
     }
     if (view.details.contains(MapDetail.track)) _drawGroundTrack(canvas, size);
-    canvas.restore();
   }
 
   void _drawCap(
@@ -109,7 +130,8 @@ class WorldMapLayers extends CustomPainter {
     WorldPoint center,
     double radius,
     Color? fill,
-    Color? outline, {
+    Color? outline,
+    Rect worldVisible, {
     ui.Image? illumination,
   }) {
     final centerLat = _radians(center.lat);
@@ -120,8 +142,8 @@ class WorldMapLayers extends CustomPainter {
     final sinRadius = math.sin(radius);
     final path = Path();
     const step = 1.0;
-    final top = math.max(0, visible.top).toDouble();
-    final bottom = math.min(size.height, visible.bottom);
+    final top = worldVisible.top;
+    final bottom = worldVisible.bottom;
     for (var y = top; y < bottom; y += step) {
       final latitude = _latitudeAtY((y + step * 0.5) / size.height);
       final projection = math.cos(latitude) * cosLat;
@@ -265,32 +287,32 @@ class WorldMapLayers extends CustomPainter {
     }
   }
 
-  void _drawGrid(Canvas canvas, Size size) {
+  void _drawGrid(Canvas canvas, Size size, Rect worldVisible) {
     const alphabet = 'ABCDEFGHIJKLMNOPQR';
     final field = size.width < 180 * 23;
     final divisions = field ? 18 : 180;
     final cellWidth = size.width / divisions;
-    final startX = (visible.left / cellWidth).floor().clamp(0, divisions);
-    final endX = (visible.right / cellWidth).ceil().clamp(0, divisions);
+    final startX = (worldVisible.left / cellWidth).floor().clamp(0, divisions);
+    final endX = (worldVisible.right / cellWidth).ceil().clamp(0, divisions);
     double gridRow(double y) =>
         (90 - _degrees(_latitudeAtY(y / size.height))) * divisions / 180;
     double rowY(int row) => _worldY(90 - row * 180 / divisions) * size.height;
-    final startY = gridRow(visible.top).floor().clamp(0, divisions);
-    final endY = gridRow(visible.bottom).ceil().clamp(0, divisions);
+    final startY = gridRow(worldVisible.top).floor().clamp(0, divisions);
+    final endY = gridRow(worldVisible.bottom).ceil().clamp(0, divisions);
     final grid = Paint()
       ..color = terrain ? const Color(0xB8323439) : const Color(0x807FC4FF)
       ..strokeWidth = terrain && field ? 1.1 : 0.7;
     for (var x = startX; x <= endX; x++) {
       canvas.drawLine(
-        Offset(x * cellWidth, visible.top),
-        Offset(x * cellWidth, visible.bottom),
+        Offset(x * cellWidth, worldVisible.top),
+        Offset(x * cellWidth, worldVisible.bottom),
         grid,
       );
     }
     for (var y = startY; y <= endY; y++) {
       canvas.drawLine(
-        Offset(visible.left, rowY(y)),
-        Offset(visible.right, rowY(y)),
+        Offset(worldVisible.left, rowY(y)),
+        Offset(worldVisible.right, rowY(y)),
         grid,
       );
     }

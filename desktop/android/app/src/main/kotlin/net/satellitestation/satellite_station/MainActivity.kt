@@ -7,6 +7,9 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Handler
+import android.os.Looper
+import android.speech.tts.TextToSpeech
 import android.view.WindowManager
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
@@ -16,14 +19,53 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
 class MainActivity : FlutterActivity() {
+    private val fieldStation by lazy { FieldStation(this) }
     private val playback = Executors.newSingleThreadExecutor()
     private var track: AudioTrack? = null
     private val recording = Executors.newSingleThreadExecutor()
     private var microphone: AudioRecord? = null
     private val sampleRate = 24_000
+    private var passVoice: TextToSpeech? = null
+    private var passVoiceStatus: Int? = null
+    private val pendingAnnouncements = mutableListOf<String>()
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val main = Handler(Looper.getMainLooper())
+        passVoiceStatus = null
+        val voice = TextToSpeech(applicationContext) { status ->
+            main.post {
+                val current = passVoice ?: return@post
+                passVoiceStatus = status
+                if (status == TextToSpeech.SUCCESS) {
+                    current.setAudioAttributes(AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build())
+                    pendingAnnouncements.forEach { speakPass(current, it) }
+                }
+                pendingAnnouncements.clear()
+            }
+        }
+        passVoice = voice
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/announcements")
+            .setMethodCallHandler { call, result ->
+                val message = call.arguments as? String
+                when {
+                    call.method != "speak" -> result.notImplemented()
+                    message == null -> result.error("invalid_message", "Expected text to announce.", null)
+                    passVoiceStatus == null -> {
+                        pendingAnnouncements.add(message)
+                        result.success(null)
+                    }
+                    passVoiceStatus == TextToSpeech.SUCCESS -> {
+                        speakPass(voice, message)
+                        result.success(null)
+                    }
+                    else -> result.error("speech_unavailable", "Android speech is unavailable.", null)
+                }
+            }
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/field")
+            .setMethodCallHandler(fieldStation::handle)
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/voice_microphone")
             .setMethodCallHandler { call, result ->
                 if (call.method == "permission") {
@@ -176,7 +218,16 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun speakPass(voice: TextToSpeech, message: String) {
+        voice.speak(message, TextToSpeech.QUEUE_ADD, null, message)
+    }
+
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/announcements")
+            .setMethodCallHandler(null)
+        passVoice?.shutdown()
+        passVoice = null
+        pendingAnnouncements.clear()
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "satellite_station/voice_microphone")
             .setMethodCallHandler(null)
         recording.execute { stopMicrophone() }
@@ -188,7 +239,18 @@ class MainActivity : FlutterActivity() {
         super.cleanUpFlutterEngine(flutterEngine)
     }
 
+    override fun onPause() {
+        fieldStation.onPause()
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        fieldStation.onResume()
+    }
+
     override fun onDestroy() {
+        fieldStation.destroy()
         super.onDestroy()
         playback.shutdown()
     }

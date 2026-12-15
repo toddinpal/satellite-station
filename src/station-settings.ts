@@ -1,10 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { rename, rm, writeFile } from "node:fs/promises";
+import { isDeepStrictEqual } from "node:util";
 import { amsatHeardMaxHours } from "./amsat-status.js";
 import { FT817_TX_UPDATE_SECONDS, receiveVfos, type HamlibEndpoint } from "./hamlib.js";
 import { maidenheadCenter, maidenheadGrid } from "./location.js";
 import { orbitProviderLabels, type CustomOrbitSource } from "./orbits.js";
-import { numberInRange, parseLiveProfile, readJson } from "./profile.js";
+import { numberInRange, parseLiveProfile, parseNoradId, parseSavedSatellite, readJson, type SavedTarget } from "./profile.js";
 
 export function endpoint(value: unknown, label: string): HamlibEndpoint | undefined {
   if (value === undefined || value === "") return undefined;
@@ -176,6 +177,155 @@ export async function loadStationSettings(path: string) {
   return state(object(await readJson(path), "Station profile"));
 }
 
+async function writeStationProfile(path: string, candidate: Record<string, unknown>) {
+  const temp = `${path}.${randomUUID()}.new`;
+  try {
+    await writeFile(temp, JSON.stringify(candidate, null, 2) + "\n", { flag: "wx", mode: 0o600 });
+    await rename(temp, path);
+  } finally {
+    await rm(temp, { force: true });
+  }
+}
+
+const transponderModes = ["FM", "FM-N", "USB", "LSB", "CW", "CW-R", "AM", "DATA-USB", "DATA-LSB", "DATA-FM"];
+
+const radioFields = ["downlinkHz", "uplinkHz", "downlinkMode", "uplinkMode", "uplinkToneHz", "satnogsId"] as const;
+const conflict = Symbol("catalog conflict");
+
+function mergeValue<T>(base: T, phone: T, station: T): T | typeof conflict {
+  if (isDeepStrictEqual(phone, base) || isDeepStrictEqual(phone, station)) return station;
+  if (isDeepStrictEqual(station, base)) return phone;
+  return conflict;
+}
+
+function mergeSatellite(base: SavedTarget | undefined, phone: SavedTarget | undefined, station: SavedTarget | undefined) {
+  const whole = mergeValue(base, phone, station);
+  if (whole !== conflict || !base || !phone || !station) return whole;
+
+  // Keep frequency, mode, and tone changes together for a given transponder.
+  const radio = (entry: SavedTarget) => Object.fromEntries(radioFields.map((key) => [key, entry[key]]));
+  const settings = mergeValue(radio(base), radio(phone), radio(station));
+  const name = mergeValue(base.name, phone.name, station.name);
+  if (settings === conflict || name === conflict) return conflict;
+  const byId = (entry: SavedTarget) => new Map(entry.alternatives?.map((preset) => [preset.id, preset]));
+  const [oldPresets, phonePresets, stationPresets] = [base, phone, station].map(byId);
+  const alternatives = [];
+  for (const id of new Set([...stationPresets.keys(), ...phonePresets.keys()])) {
+    const preset = mergeValue(oldPresets.get(id), phonePresets.get(id), stationPresets.get(id));
+    if (preset === conflict) return conflict;
+    if (preset) alternatives.push(preset);
+  }
+  return parseSavedSatellite({ noradId: base.noradId, name, ...settings, alternatives });
+}
+
+export async function syncStationCatalog(path: string, value: unknown) {
+  if (!Array.isArray(value) || value.length > 1000) throw new Error("Invalid satellite catalog changes.");
+  const data = object(await readJson(path), "Station profile");
+  const { satellites } = parseLiveProfile(data);
+  const raw = new Map((data.satellites as Record<string, unknown>[] ?? []).map((row) => [row.noradId as number, row]));
+  const conflicts: number[] = [];
+  const seen = new Set<number>();
+  let changed = false;
+  for (const input of value) {
+    const { noradId: inputId, before, after, initial } = object(input, "Catalog change");
+    const id = parseNoradId(inputId);
+    if (seen.has(id)) throw new Error(`Duplicate catalog change for NORAD ${id}.`);
+    seen.add(id);
+    const parse = (entry: unknown) => {
+      if (entry === null) return undefined;
+      const target = parseSavedSatellite(entry);
+      if (target.noradId !== id) throw new Error("Catalog change has a mismatched NORAD ID.");
+      return target;
+    };
+    const base = parse(before);
+    const phone = parse(after);
+    const station = satellites.get(id);
+    const merged = initial === true && !station && phone ? phone : mergeSatellite(base, phone, station);
+    if (merged === conflict) {
+      conflicts.push(id);
+    } else if (!isDeepStrictEqual(merged, station)) {
+      changed = true;
+      if (merged) {
+        satellites.set(id, merged);
+        const previous = raw.get(id);
+        const oldPresets = previous?.alternatives as Record<string, unknown>[] | undefined;
+        raw.set(id, { ...previous, ...merged, satnogsId: merged.satnogsId,
+          alternatives: merged.alternatives?.map((preset) => ({ ...oldPresets?.find((row) => row.id === preset.id),
+            ...preset, satnogsId: preset.satnogsId })) });
+      } else {
+        satellites.delete(id);
+        raw.delete(id);
+      }
+    }
+  }
+  if (changed) await writeStationProfile(path, { ...data, satellites: [...raw.values()] });
+  return { satellites, conflicts, changed };
+}
+
+export async function saveStationTransponder(path: string, id: unknown, presetId: unknown, value: unknown) {
+  const noradId = parseNoradId(id);
+  const data = object(await readJson(path), "Station profile");
+  const existing = (data.satellites as Record<string, unknown>[] ?? []).find((row) => row.noradId === noradId);
+  if (!existing) throw new Error("Save the satellite before editing its transponder.");
+  const input = object(value, "Transponder");
+  const changes = Object.fromEntries(radioFields.filter((key) => key !== "satnogsId" && Object.hasOwn(input, key))
+    .map((key) => [key, input[key] ?? undefined]));
+  if (changes.downlinkHz === undefined) throw new Error("Enter a receive frequency.");
+  let updated = { ...existing, ...changes };
+  if (presetId != null) {
+    const presets = existing.alternatives as Record<string, unknown>[] | undefined;
+    if (!presets?.some((preset) => preset.id === presetId)) throw new Error("The operating preset is unavailable.");
+    updated = { ...existing, alternatives: presets.map((preset) => preset.id === presetId ? { ...preset, ...changes } : preset) };
+  }
+  const satellite = parseSavedSatellite(updated);
+  await writeStationProfile(path, { ...data, satellites: (data.satellites as unknown[]).map((row) => row === existing ? updated : row) });
+  return satellite;
+}
+
+export async function addStationSatellite(path: string, value: unknown) {
+  const input = object(value, "Satellite");
+  const noradId = parseNoradId(input.noradId);
+  const satnogsId = input.satnogsId;
+  if (satnogsId !== undefined && (typeof satnogsId !== "string" || !/^[A-Za-z0-9-]{1,64}$/.test(satnogsId))) {
+    throw new Error("Invalid SatNOGS transmitter ID.");
+  }
+  const name = typeof input.name === "string" ? input.name.trim() : "";
+  if (!name || name.length > 100 || /[\u0000-\u001f]/.test(name)) {
+    throw new Error("Enter a satellite name of up to 100 characters.");
+  }
+  const downlinkHz = integer(input.downlinkHz, "Receive frequency (Hz)", 1000, 100e9);
+  const downlinkMode = choice(input.downlinkMode, transponderModes, "receive mode");
+  const uplinkHz = input.uplinkHz === undefined ? undefined : integer(input.uplinkHz, "Transmit frequency (Hz)", 1000, 100e9);
+  const uplinkMode = uplinkHz === undefined ? undefined : choice(input.uplinkMode, transponderModes, "transmit mode");
+  const uplinkToneHz = input.uplinkToneHz === undefined ? undefined :
+    numberInRange(input.uplinkToneHz, "Uplink CTCSS tone (Hz)", 67, 254.1);
+  if (uplinkToneHz !== undefined && !["FM", "FM-N", "DATA-FM"].includes(uplinkMode ?? "")) {
+    throw new Error("An uplink CTCSS tone requires an FM transmit frequency.");
+  }
+
+  const data = object(await readJson(path), "Station profile");
+  const existing = parseLiveProfile(data).satellites.get(noradId);
+  if (existing && !satnogsId) {
+    throw new Error(`NORAD ${noradId} is already in Saved satellites.`);
+  }
+  const transponder = { name, downlinkHz, downlinkMode, uplinkHz, uplinkMode, uplinkToneHz, satnogsId };
+  const satellites = data.satellites as Record<string, unknown>[] ?? [];
+  const addedPresetId = existing && satnogsId ? `satnogs-${satnogsId}` : undefined;
+  if (existing?.satnogsId === satnogsId && satnogsId !== undefined ||
+      existing?.alternatives?.some((preset) => preset.id === addedPresetId)) {
+    throw new Error("This SatNOGS transmitter is already saved.");
+  }
+  const candidate = { ...data, satellites: addedPresetId
+    ? satellites.map((row) => row.noradId === noradId ? {
+      ...row,
+      alternatives: [...(row.alternatives as unknown[] ?? []), { id: addedPresetId, ...transponder }],
+    } : row)
+    : [...satellites, { noradId, ...transponder }] };
+  const satellite = parseLiveProfile(candidate).satellites.get(noradId)!;
+  await writeStationProfile(path, candidate);
+  return { satellite, addedPresetId };
+}
+
 export async function saveStationSettings(path: string, value: unknown) {
   const changes = object(value, "Station settings");
   const data = object(await readJson(path), "Station profile");
@@ -191,12 +341,6 @@ export async function saveStationSettings(path: string, value: unknown) {
         ? { orbitSources: [updatedPreferences.orbitSource] } : {}) },
   };
   const updated = state(candidate);
-  const temp = `${path}.${randomUUID()}.new`;
-  try {
-    await writeFile(temp, JSON.stringify(candidate, null, 2) + "\n", { flag: "wx", mode: 0o600 });
-    await rename(temp, path);
-  } finally {
-    await rm(temp, { force: true });
-  }
+  await writeStationProfile(path, candidate);
   return updated;
 }

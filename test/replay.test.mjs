@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { createServer } from "node:net";
 import { createInterface } from "node:readline";
 import { test } from "node:test";
-import { HamlibReceiver } from "../dist/hamlib.js";
+import { HamlibReceiver, requirePttMode } from "../dist/hamlib.js";
 import { readProfile } from "../dist/profile.js";
 import { correctedFrequencies, findPass, trackAt } from "../dist/tracking.js";
 
@@ -49,6 +49,27 @@ async function fakeHamlib(t, vfoReply, frequencyReply = "RPRT 0") {
   t.after(() => server.close());
   return { port: server.address().port, seen };
 }
+
+test("mobile CAT checks the active Hamlib PTT setting without keying the radio", async (t) => {
+  let configured = "ptt_type=RIG\nRPRT 0";
+  let caps = "PTT type:\tRig capable\nRPRT 0";
+  const { port, seen } = await fakeHamlib(t, "1", (command) => {
+    if (command === "+\\get_conf ptt_type") return `get_conf: currVFO:ptt_type\n${configured}`;
+    assert.equal(command, "+\\dump_caps");
+    return caps;
+  });
+  const endpoint = { host: "127.0.0.1", port };
+  await requirePttMode(endpoint, "Rig");
+  await assert.rejects(requirePttMode(endpoint, "None"), /PTT type None/);
+  assert.deepEqual(seen, ["+\\get_conf ptt_type", "+\\get_conf ptt_type"]);
+  configured = "ptt_type=NONE\nRPRT 0";
+  await requirePttMode(endpoint, "None");
+  await assert.rejects(requirePttMode(endpoint, "Rig"), /PTT type Rig/);
+  configured = "RPRT -11";
+  await assert.rejects(requirePttMode(endpoint, "Rig"), /PTT type Rig/);
+  caps = "PTT type:\tNone\nRPRT 0";
+  await requirePttMode(endpoint, "None");
+});
 
 test("CAT sends only addressed RX frequency updates and skips repeats", async (t) => {
   const { port, seen } = await fakeHamlib(t, "1");

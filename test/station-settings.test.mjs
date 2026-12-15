@@ -122,6 +122,7 @@ setTimeout(() => process.exit(), 7000).unref();
 `, { mode: 0o700 });
   for (const [name, serial, model, baud, catPtt] of [
     ["rigctld", "COM17", 1020, 38400, false], ["rigctld", "COM17", 1020, 38400, true],
+    ["rigctld", "COM19", 1035, 38400, true],
     ["rotctld", "COM5", 603, 115200, false],
   ]) {
     const reserve = createServer();
@@ -142,6 +143,8 @@ setTimeout(() => process.exit(), 7000).unref();
     if (name === "rigctld") {
       assert.deepEqual(args.slice(10, 13), ["--vfo", "-P", catPtt ? "RIG" : "NONE"]);
       assert.ok(args[14].includes(catPtt ? "ptt_type=RIG" : "ptt_type=None"));
+      assert.equal(args[14].includes("rts_state=OFF"), model !== 1035);
+      assert.equal(args[14].includes("serial_handshake=Hardware"), model === 1035);
     }
   }
 });

@@ -2,6 +2,7 @@
 
 #include <flutter/method_channel.h>
 #include <flutter/standard_method_codec.h>
+#include <sapi.h>
 
 #include <optional>
 
@@ -53,6 +54,42 @@ bool FlutterWindow::OnCreate() {
         }
         result->Success();
       });
+  flutter::MethodChannel<> announcements_channel(
+      flutter_controller_->engine()->messenger(),
+      "satellite_station/announcements",
+      &flutter::StandardMethodCodec::GetInstance());
+  announcements_channel.SetMethodCallHandler(
+      [this](const flutter::MethodCall<>& call,
+             std::unique_ptr<flutter::MethodResult<>> result) {
+        if (call.method_name() != "speak") {
+          result->NotImplemented();
+          return;
+        }
+        const auto* message = std::get_if<std::string>(call.arguments());
+        if (!message) {
+          result->Error("invalid_message", "Expected text to announce.");
+          return;
+        }
+        const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                                message->c_str(), -1,
+                                                nullptr, 0);
+        std::wstring speech(length, L'\0');
+        if (!length ||
+            !MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS,
+                                 message->c_str(), -1, speech.data(), length)) {
+          result->Error("invalid_message", "Could not decode the announcement.");
+          return;
+        }
+        if ((!voice_ && FAILED(CoCreateInstance(__uuidof(SpVoice), nullptr,
+                                                CLSCTX_INPROC_SERVER,
+                                                IID_PPV_ARGS(&voice_)))) ||
+            FAILED(voice_->Speak(speech.c_str(), SPF_ASYNC | SPF_IS_NOT_XML,
+                                 nullptr))) {
+          result->Error("speech_unavailable", "Windows speech is unavailable.");
+          return;
+        }
+        result->Success();
+      });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -68,6 +105,10 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  if (voice_) {
+    voice_->Release();
+    voice_ = nullptr;
+  }
   if (flutter_controller_) {
     flutter_controller_ = nullptr;
   }

@@ -1,8 +1,8 @@
 {
   "name": "satellite-pass-cli",
-  "version": "0.3.5",
+  "version": "0.3.14",
   "private": true,
-  "license": "Unlicense",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22"

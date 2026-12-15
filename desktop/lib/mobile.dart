@@ -6,9 +6,14 @@ import 'package:material_ui/material_ui.dart';
 import 'package:mobile_scanner/mobile_scanner.dart';
 
 import 'bridge.dart' show StationMessage;
+import 'catalog_sync_panel.dart';
+import 'field_catalog.dart';
+import 'field_hardware.dart';
+import 'local_station_connection.dart';
 import 'main.dart' show StationApp, stationAppName;
 import 'hold_to_talk.dart';
 import 'mobile_connection.dart';
+import 'ptt_button.dart';
 import 'station_theme.dart';
 
 void main() {
@@ -26,7 +31,10 @@ class MobileStation extends StatefulWidget {
 class _MobileStationState extends State<MobileStation> {
   static const _store = MethodChannel('satellite_station/pairing');
   final _pairingCode = TextEditingController();
+  final _catalog = FieldCatalog();
+  late final AppLifecycleListener _catalogLifecycle;
   MobileStationConnection? _station;
+  LocalStationConnection? _local;
   StreamSubscription<bool>? _pairingEvents;
   StationPairing? _savedPairing;
   String? _error;
@@ -34,6 +42,9 @@ class _MobileStationState extends State<MobileStation> {
   @override
   void initState() {
     super.initState();
+    _catalogLifecycle = AppLifecycleListener(
+      onResume: () => unawaited(_catalog.sync()),
+    );
     unawaited(_readPairing());
   }
 
@@ -43,6 +54,10 @@ class _MobileStationState extends State<MobileStation> {
       if (mounted && code != null && _savedPairing == null) {
         final pairing = StationPairing.parse(code);
         setState(() => _savedPairing = pairing);
+        _catalog.configure(
+          station: pairing.fingerprint,
+          exchange: pairing.exchangeCatalog,
+        );
       }
     } on Exception {
       // Pairing by QR or text still works if local storage is unavailable.
@@ -51,11 +66,18 @@ class _MobileStationState extends State<MobileStation> {
 
   Future<void> _remember(MobileStationConnection station) async {
     final code = station.pairing.encode();
-    if (_savedPairing?.encode() == code) return;
+    if (_savedPairing?.encode() == code) {
+      unawaited(_catalog.sync());
+      return;
+    }
     try {
       await _store.invokeMethod<void>('save', code);
       if (mounted && _station == station) {
         setState(() => _savedPairing = station.pairing);
+        _catalog.configure(
+          station: station.pairing.fingerprint,
+          exchange: station.pairing.exchangeCatalog,
+        );
       }
     } on Exception {
       // The authenticated session can still be used.
@@ -65,7 +87,10 @@ class _MobileStationState extends State<MobileStation> {
   Future<void> _forget() async {
     try {
       await _store.invokeMethod<void>('clear');
-      if (mounted) setState(() => _savedPairing = null);
+      if (mounted) {
+        setState(() => _savedPairing = null);
+        _catalog.configure();
+      }
     } on Exception {
       if (mounted)
         setState(() => _error = 'Could not remove the saved pairing.');
@@ -108,16 +133,49 @@ class _MobileStationState extends State<MobileStation> {
     if (station != null) unawaited(station.close());
   }
 
+  void _openLocal() {
+    setState(
+      () => _local = LocalStationConnection(
+        hardware: FieldHardware(),
+        catalog: _catalog,
+      ),
+    );
+    unawaited(_catalog.sync());
+  }
+
+  Future<void> _closeLocal() async {
+    final local = _local;
+    if (local == null) return;
+    try {
+      await local.close();
+    } finally {
+      if (mounted) setState(() => _local = null);
+    }
+  }
+
   @override
   void dispose() {
+    _catalogLifecycle.dispose();
     _pairingCode.dispose();
     unawaited(_pairingEvents?.cancel());
     if (_station case final station?) unawaited(station.close());
+    if (_local case final local?) unawaited(local.close());
+    _catalog.dispose();
     super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_local case final local?) {
+      return StationApp(
+        key: ObjectKey(local),
+        connection: local,
+        remoteActions: _FieldActions(
+          hardware: local.hardware,
+          changeMode: _closeLocal,
+        ),
+      );
+    }
     if (_station case final station?) {
       return StationApp(
         key: ObjectKey(station),
@@ -159,12 +217,27 @@ class _MobileStationState extends State<MobileStation> {
                       ),
                     ),
                     const SizedBox(height: 8),
+                    FilledButton.icon(
+                      onPressed: Platform.isAndroid ? _openLocal : null,
+                      icon: const Icon(Icons.satellite_alt),
+                      label: const Text('Use this device'),
+                    ),
+                    const SizedBox(height: 8),
+                    const Text(
+                      'Predict passes on this phone and connect field hardware directly.',
+                    ),
+                    const SizedBox(height: 16),
+                    const Divider(),
+                    const SizedBox(height: 8),
+                    const Text('Connect to a station'),
+                    const SizedBox(height: 4),
                     const Text(
                       'Join the station’s Wi-Fi and open Phone pairing on the station computer.',
                     ),
                     const SizedBox(height: 16),
                     if (_savedPairing case final saved?) ...[
                       Text('Saved station · ${saved.host}:${saved.port}'),
+                      CatalogSyncPanel(catalog: _catalog),
                       const SizedBox(height: 6),
                       FilledButton(
                         onPressed: () => _openStation(saved),
@@ -229,6 +302,61 @@ class _MobileStationState extends State<MobileStation> {
       ),
     );
   }
+}
+
+class _FieldActions extends StatelessWidget {
+  const _FieldActions({required this.hardware, required this.changeMode});
+
+  final FieldHardware hardware;
+  final Future<void> Function() changeMode;
+
+  @override
+  Widget build(BuildContext context) => ListenableBuilder(
+    listenable: hardware,
+    builder: (context, _) => Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          spacing: 10,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          children: [
+            FilledButton.icon(
+              onPressed: hardware.voiceHeld ? null : hardware.listen,
+              icon: Icon(
+                hardware.listening
+                    ? Icons.volume_off_outlined
+                    : Icons.headphones_outlined,
+              ),
+              label: Text(hardware.listening ? 'Mute receive audio' : 'Listen'),
+            ),
+            PttButton(
+              enabled: hardware.voiceReady || hardware.voiceHeld,
+              transmitting: hardware.voiceSending,
+              disabledReason:
+                  'Enable Phone PTT and Split CAT for an active voice pass.',
+              onHold: () => unawaited(hardware.startVoice()),
+              onRelease: () => unawaited(hardware.stopVoice()),
+            ),
+            TextButton(onPressed: changeMode, child: const Text('Switch mode')),
+            const Text('On this device'),
+          ],
+        ),
+        if (hardware.radioError case final error?)
+          Text(
+            error,
+            style: TextStyle(color: Theme.of(context).colorScheme.error),
+          ),
+        if (hardware.voiceError case final error?)
+          Semantics(
+            liveRegion: true,
+            child: Text(
+              error,
+              style: TextStyle(color: Theme.of(context).colorScheme.error),
+            ),
+          ),
+      ],
+    ),
+  );
 }
 
 class _PairingScanner extends StatefulWidget {

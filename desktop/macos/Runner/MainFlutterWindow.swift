@@ -1,8 +1,10 @@
 import Cocoa
+import AVFoundation
 import FlutterMacOS
 
 class MainFlutterWindow: NSWindow {
   private var windowChannel: FlutterMethodChannel?
+  private let speech = AVSpeechSynthesizer()
 
   func openStationSettings() {
     windowChannel?.invokeMethod("openSettings", arguments: nil)
@@ -30,6 +32,22 @@ class MainFlutterWindow: NSWindow {
         return
       }
       self?.title = title
+      result(nil)
+    }
+
+    let announcementsChannel = FlutterMethodChannel(
+      name: "satellite_station/announcements",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
+    announcementsChannel.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "speak" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard let message = call.arguments as? String else {
+        result(FlutterError(code: "invalid_message", message: "Expected text to announce.", details: nil))
+        return
+      }
+      self?.speech.speak(AVSpeechUtterance(string: message))
       result(nil)
     }
 

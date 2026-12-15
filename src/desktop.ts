@@ -4,6 +4,7 @@ import { createServer } from "node:net";
 import { basename } from "node:path";
 import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
+import { isDeepStrictEqual } from "node:util";
 import { monitorAmsatStatus } from "./amsat-status.js";
 import { monitorAmsatComments } from "./amsat-comments.js";
 import { clearCablePosition, matchesCablePosition, readCablePosition, restartCheckingCablePosition, writeCablePosition, type SavedCablePosition } from "./cable-state.js";
@@ -15,7 +16,7 @@ import { assertFreshEpoch, catalogTargets, isNoaaSatellite, MergedOrbitSource, O
 import { needsMove, planPointing } from "./pointing.js";
 import { numberInRange, parseNoradId, parseUtc, readProfile, type TargetProfile, type TrackingProfile } from "./profile.js";
 import { acquisitionTime, findPass, groundTrack, lookAt, pointingDegrees, trackAt, type Pass } from "./tracking.js";
-import { endpoint, isLoopback, loadStationSettings, saveStationSettings } from "./station-settings.js";
+import { addStationSatellite, endpoint, isLoopback, loadStationSettings, saveStationSettings, saveStationTransponder, syncStationCatalog } from "./station-settings.js";
 import { hamlibChoices, HamlibStartupError, probeHamlibPort, restartHamlibDaemon, startHamlibDaemon } from "./hamlib-daemons.js";
 import { home, isCompassHome, returnRotatorHome, rotatorIsHome } from "./rotator-home.js";
 import { mapAstronomy } from "./map-astronomy.js";
@@ -96,6 +97,7 @@ async function main() {
   let requestRemotePtt: ((lease: number, action: "start" | "keep" | "stop") => Promise<void>) | undefined;
   let lookup: AbortController | undefined;
   let preview: AbortController | undefined;
+  let pathPreview: AbortController | undefined;
   let kepsRefresh: AbortController | undefined;
   let rotatorMonitor: AbortController | undefined;
   let rotatorMonitorOptions: Message | undefined;
@@ -180,9 +182,20 @@ async function main() {
   }
 
   function storeSettings(changes: unknown) {
-    const saved = settingsWrite.then(() => saveStationSettings(stationFile, changes));
+    return queueProfileWrite(() => saveStationSettings(stationFile, changes));
+  }
+
+  function queueProfileWrite<T>(write: () => Promise<T>) {
+    const saved = settingsWrite.then(write);
     settingsWrite = saved.catch(() => {});
     return saved;
+  }
+
+  function savedSatellites() {
+    const satellites = [...station.satellites.values()];
+    return { satellites, groups: groups.map((group) => ({ ...group,
+      savedIds: satellites.filter((entry) => inGroup(group.id, entry)).map((entry) => entry.noradId),
+    })) };
   }
 
   async function discardCableCheckpoint() {
@@ -525,7 +538,7 @@ async function main() {
         emit({ type: "preview", requestId: options.requestId, at: iso(now), ...sample,
           groundTrack: groundTrack(profile.orbit, now), ...mapAstronomy(now),
           pass: times, elements: elementReadout(elements),
-          rxDopplerHz: sample.rxHz === undefined || target === undefined ? undefined : sample.rxHz - target.downlinkHz });
+          rxDopplerHz: sample.rxHz === undefined || target?.downlinkHz === undefined ? undefined : sample.rxHz - target.downlinkHz });
         await delay(1000, undefined, { signal });
       } while (Date.now() < elements.refreshAtMs);
     }
@@ -950,6 +963,7 @@ async function main() {
         } : undefined,
         async begin(pass, profile) {
           knownLos = !pass.endsAtSearchLimit;
+          if (!pass.startsInProgress) emit({ type: "passBoundary", boundary: "aos" });
           orbit = profile.orbit;
           preview?.abort();
           const [, mountResult] = await Promise.allSettled([
@@ -985,6 +999,7 @@ async function main() {
           emitSample(time, track, orbit, rigResult.value);
         },
       });
+      if (knownLos && !signal.aborted) emit({ type: "passBoundary", boundary: "los" });
       returnHome = desktopPass && homeAfterPass && knownLos && !!mount;
     } finally {
       voiceWindowOpen = false;
@@ -1127,6 +1142,31 @@ async function main() {
         if (gatewayEngine) emit({ type: "gatewaySettings", settings: updated.settings });
         return;
       }
+      if (operation === "addSatellite") {
+        const { satellite, addedPresetId } = await queueProfileWrite(() => addStationSatellite(stationFile, options.target));
+        station.satellites.set(satellite.noradId, satellite);
+        emit({ type: "savedSatellites", ...savedSatellites(), addedId: satellite.noradId, addedPresetId });
+        return;
+      }
+      if (operation === "saveTransponder") {
+        const satellite = await queueProfileWrite(() => saveStationTransponder(stationFile, options.noradId, options.presetId, options.transponder));
+        station.satellites.set(satellite.noradId, satellite);
+        emit({ type: "savedSatellites", ...savedSatellites(), updatedId: satellite.noradId });
+        return;
+      }
+      if (operation === "catalogSync" && gatewayEngine && options.gatewayOrigin === "catalog") {
+        try {
+          const result = await queueProfileWrite(() => syncStationCatalog(stationFile, options.changes));
+          const catalogChanged = result.changed || !isDeepStrictEqual(result.satellites, station.satellites);
+          station.satellites = result.satellites;
+          const catalog = savedSatellites();
+          if (catalogChanged) emit({ type: "savedSatellites", ...catalog, catalogChanged: true });
+          emit({ type: "catalogSyncResult", syncId: options.syncId, satellites: catalog.satellites, conflicts: result.conflicts });
+        } catch (error) {
+          emit({ type: "catalogSyncResult", syncId: options.syncId, message: errorText(error) });
+        }
+        return;
+      }
       if (operation === "saveStationSettings" || operation === "saveObserver") {
         if (!desktopApp) throw new Error("Edit station settings on the station computer.");
         if (operation === "saveObserver" && (!gatewayEngine || options.gatewayOrigin !== "phone")) {
@@ -1149,11 +1189,11 @@ async function main() {
             lastCableRead = undefined;
             cable = updated.profile.rotator.cableWrap &&
               new CableWrapGuard(updated.profile.rotator.cableWrap, updated.profile.rotator);
-            await discardCableCheckpoint();
           }
           station = updated.profile;
           orbitPreferences = updated.settings.preferences;
           homeAfterPass = updated.settings.preferences.homeAfterPass;
+          if (rotatorChanged) await discardCableCheckpoint();
           emit({ type: "stationSettings", settings: updated.settings, location: updated.location,
             cableWrap: cable?.snapshot(), rotatorChanged });
         } finally {
@@ -1196,6 +1236,35 @@ async function main() {
           if (!controller.signal.aborted) throw error;
         } finally {
           if (lookup === controller) lookup = undefined;
+        }
+      } else if (operation === "previewPath") {
+        pathPreview?.abort();
+        const controller = new AbortController();
+        pathPreview = controller;
+        try {
+          const noradId = parseNoradId(options.noradId);
+          const source = orbitSource(options.source, selectGroup(options.group));
+          const elements = await source.satellite(noradId, controller.signal);
+          controller.signal.throwIfAborted();
+          const profile = { observer: station.observer, name: elements.name, orbit: elements.orbit };
+          const minimum = trackingElevation(options.minimumElevation, options.useRotator === true);
+          const from = options.startsAt === undefined ? Date.now() : parseUtc(String(options.startsAt));
+          const pass = findPass(profile, from, minimum, 1);
+          const times = passTimes(profile, pass, minimum);
+          const start = times.aosAt === undefined ? pass.startMs : Date.parse(times.aosAt);
+          const segments = Math.min(120, Math.max(1, Math.ceil((pass.endMs - start) / 5_000)));
+          const points = Array.from({ length: segments + 1 }, (_, index) => {
+            const at = start + Math.round((pass.endMs - start) * index / segments);
+            const { azimuthDeg, elevationDeg, satelliteLatitudeDeg, satelliteLongitudeDeg } = trackAt(profile, at);
+            return [azimuthDeg, elevationDeg, satelliteLatitudeDeg, satelliteLongitudeDeg];
+          });
+          emit({ type: "previewPath", requestId: options.requestId, pass: times, points });
+        } catch (error) {
+          if (!controller.signal.aborted) {
+            emit({ type: "previewPath", requestId: options.requestId, message: errorText(error) });
+          }
+        } finally {
+          if (pathPreview === controller) pathPreview = undefined;
         }
       } else if (operation === "preview") {
         preview?.abort();
@@ -1334,6 +1403,7 @@ async function main() {
     }
     lookup?.abort();
     preview?.abort();
+    pathPreview?.abort();
     kepsRefresh?.abort();
     rotatorMonitor?.abort();
     rigMonitor?.abort();
@@ -1347,17 +1417,14 @@ async function main() {
     input.close();
     process.stdin.pause();
   });
-  const saved = [...station.satellites.values()];
   emit({
     type: "ready",
+    catalogSync: gatewayEngine,
     canRestartHamlib: process.platform === "win32",
     cableWrap: cable?.snapshot(),
     location: initial.location,
     settings: desktopApp ? initial.settings : undefined,
-    satellites: saved,
-    groups: groups.map((group) => ({ ...group,
-      savedIds: saved.filter((entry) => inGroup(group.id, entry)).map((entry) => entry.noradId),
-    })),
+    ...savedSatellites(),
   });
   if (desktopApp) {
     const { preferences } = initial.settings;

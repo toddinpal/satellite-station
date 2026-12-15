@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { EventEmitter, once } from "node:events";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -28,6 +28,45 @@ test("mobile commands cannot key the radio or select other devices", () => {
   assert.deepEqual(stationCommand({ command: "saveObserver", latitudeDeg: 39.8, longitudeDeg: -105.2,
     preferences: { radioAddress: "192.0.2.1:4532" }, catPtt: true, observer: { heightM: 7000 } }),
   { command: "saveObserver", observer: { latitudeDeg: 39.8, longitudeDeg: -105.2 } });
+});
+
+test("catalog sync uses the real engine over HTTPS without a phone control session", { timeout: 8000 }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "satellite-catalog-https-"));
+  const keyFile = join(folder, "key.pem");
+  const certFile = join(folder, "certificate.pem");
+  execFileSync("openssl", ["req", "-new", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1",
+    "-keyout", keyFile, "-out", certFile], { stdio: "ignore" });
+  const fixture = join(folder, "fixture.json");
+  const initial = JSON.parse(await readFile("profiles/station-example.json", "utf8"));
+  await writeFile(fixture, JSON.stringify(initial));
+  const offline = "data:text/javascript,globalThis.fetch=async()=>{throw new Error('Offline test')};";
+  const worker = spawn(process.execPath, ["--import", offline, "dist/desktop.js", fixture, "--gateway-engine"], { stdio: ["pipe", "pipe", "pipe"] });
+  const exited = once(worker, "close");
+  const server = startGateway({ bind: "127.0.0.1", port: 0, token: "catalog-key", desktopToken: "desktop-key", keyFile, certFile }, worker);
+  t.after(async () => {
+    server.close();
+    server.closeAllConnections();
+    worker.stdin.end();
+    await exited;
+    await rm(folder, { recursive: true, force: true });
+  });
+  const ready = createInterface({ input: worker.stdout })[Symbol.asyncIterator]();
+  await once(server, "listening");
+  assert.equal(JSON.parse((await ready.next()).value).catalogSync, true);
+  const ca = await readFile(certFile);
+  const satellite = { noradId: 900010, name: "Offline phone test", downlinkHz: 436010000, downlinkMode: "FM" };
+  const reply = await new Promise((resolve, reject) => {
+    const req = request({ host: "127.0.0.1", port: server.address().port, ca, method: "POST", path: "/station/catalog",
+      headers: { Authorization: "Bearer catalog-key", "Content-Type": "application/json" } }, resolve);
+    req.on("error", reject);
+    req.end(JSON.stringify({ changes: [{ noradId: satellite.noradId, before: null, after: satellite }] }));
+  });
+  assert.equal(reply.statusCode, 200);
+  let body = "";
+  for await (const chunk of reply) body += chunk;
+  assert.deepEqual(JSON.parse(body).satellites.at(-1), satellite);
+  assert.deepEqual(JSON.parse(await readFile(fixture, "utf8")), { ...initial, satellites: [...initial.satellites, satellite] });
 });
 
 test("the TLS gateway pairs one phone, checks PTT, and stops the worker on disconnect", { timeout: 7000 }, async (t) => {
@@ -115,8 +154,14 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
   });
   const commands = [];
   const input = createInterface({ input: worker.stdin });
-  input.on("line", (line) => commands.push(JSON.parse(line)));
   const emit = (event) => worker.stdout.write(JSON.stringify(event) + "\n");
+  input.on("line", (line) => {
+    const command = JSON.parse(line);
+    commands.push(command);
+    if (command.command === "catalogSync") {
+      emit({ type: "catalogSyncResult", syncId: command.syncId, satellites: [], conflicts: [] });
+    }
+  });
   const server = startGateway({
     bind: "127.0.0.1", port: 0, token: "phone-key", desktopToken: "desktop-key", keyFile, certFile,
   }, worker);
@@ -127,7 +172,7 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
     await rm(folder, { recursive: true, force: true });
   });
   await once(server, "listening");
-  emit({ type: "ready", settings: { preferences: { radioAddress: "127.0.0.1:4536" } } });
+  emit({ type: "ready", catalogSync: true, settings: { preferences: { radioAddress: "127.0.0.1:4536" } } });
   const ca = await readFile(certFile);
   const address = { host: "127.0.0.1", port: server.address().port, ca, agent: false };
   function call(side, path, message, session) {
@@ -169,13 +214,22 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
   const phoneCommand = (command) => call("phone", "/station/command", command, phone.headers["x-station-session"]);
   const observer = { latitudeDeg: 39.8, longitudeDeg: -105.2, heightM: 1600 };
   const saveObserver = () => phoneCommand({ command: "saveObserver", ...observer });
+  const target = { noradId: 900001, name: "Test satellite", downlinkHz: 436000000, downlinkMode: "USB" };
+  const addSatellite = () => phoneCommand({ command: "addSatellite", target });
   await phoneEvents(isControl(false));
   assert.equal((await phoneEvents((event) => event.type === "ready")).settings, undefined);
   assert.equal(await status(phoneCommand({ command: "live" })), 409);
   assert.equal(await status(saveObserver()), 409);
+  assert.equal(await status(addSatellite()), 409);
 
   assert.equal(await status(dc({ command: "live", noradId: 25544 })), 204);
   const first = (await phoneEvents(passState)).pass;
+  assert.equal(await status(call("unknown", "/station/catalog", { changes: [] })), 401);
+  assert.equal(await status(call("phone", "/station/catalog", { changes: [] })), 200);
+  const sync = commands.find((command) => command.command === "catalogSync");
+  assert.equal(sync.gatewayOrigin, "catalog");
+  assert.deepEqual(sync.changes, []);
+  assert.equal(sync.brokerRequest, undefined);
   assert.equal(await status(requestControl("wait", first.id)), 204);
   assert.equal(commands.some((command) => command.command === "stop"), false);
   assert.equal(await status(dc({ command: "rotatorHome" })), 409);
@@ -198,6 +252,14 @@ test("a phone can wait for LOS or stop a desktop pass, but must wait for cleanup
   assert.equal(await status(phoneCommand({ command: "live" })), 204);
   const phonePass = (await phoneEvents(passState)).pass;
   assert.equal(await status(saveObserver()), 409);
+  assert.equal(await status(addSatellite()), 204);
+  const added = commands.find((command) => command.command === "addSatellite");
+  assert.deepEqual(added.target, target);
+  assert.equal(added.gatewayOrigin, "phone");
+  const update = { type: "savedSatellites", addedId: target.noradId, satellites: [target], groups: [] };
+  emit(update);
+  assert.deepEqual(await phoneEvents((event) => event.type === "savedSatellites"), update);
+  assert.deepEqual(await desktopEvents((event) => event.type === "savedSatellites"), update);
   emit({ type: "done", stopped: true });
   emit({ type: "commandComplete", brokerRequest: phonePass.id });
   phone.destroy();

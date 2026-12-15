@@ -1,7 +1,7 @@
 name: satellite_station
 description: Satellite pass tracking and Hamlib station control.
 publish_to: none
-version: 0.3.5+15
+version: 0.3.14+24
 
 environment:
   sdk: ^3.12.0
@@ -16,6 +16,7 @@ dependencies:
   material_ui: ^1.11.1
   mobile_scanner: ^7.5.0
   qr_flutter: ^4.1.0
+  satellite_observer: 1.0.1
   url_launcher: ^6.3.2
 
 dev_dependencies:
@@ -29,6 +30,7 @@ flutter:
     - assets/basic-world.png
     - assets/terrain-world.jpg
     - assets/basic-places.json
+    - assets/mobile-satellites.json
     - assets/basic-world-geographic.png
     - assets/black-marble-geographic.png
     - assets/black-marble-mercator.png
