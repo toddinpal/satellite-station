@@ -6,7 +6,7 @@ Satellite Station predicts amateur satellite passes and shows live azimuth, elev
 
 ## Get started
 
-- **Windows x64**. Get the portable ZIP from the repository's Releases page, extract it, and open `Start Satellite Station.cmd`. Set your Maidenhead grid square or coordinates in **Settings → Observer**. The ZIP includes Node.js. Install Hamlib separately for radio or rotator control.
+- **Windows x64**. Get the portable ZIP from the repository's Releases page, extract it, and open `Start Satellite Station.cmd`. Set your Maidenhead grid square or coordinates in **Settings → Observer**. The ZIP includes Node.js and the Visual C++ runtime. Install Hamlib separately for radio or rotator control.
 - **Linux x64 and macOS**. Extract the desktop archive and use the included **Start Satellite Station** launcher. The macOS ZIP is built for the architecture in its filename.
 - **Build from source**. Use Node.js 22 or newer and a Flutter SDK that includes Dart 3.12 or newer. Follow the [desktop build instructions](desktop/README.md#build-from-source) or the CLI examples below.
 - **Android**. Install the APK from the repository's Releases page. The [local-network gateway setup](mobile/README.md) covers station control, receive audio, and optional hold-to-talk.

@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { bundleWindowsRuntime } from "./windows-runtime.mjs";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const out = resolve(process.argv[2] ?? "release-output");
@@ -31,7 +32,9 @@ copy(nodeLicense, join(runtime, "LICENSE"));
 copy(process.execPath, join(runtime, win ? "node.exe" : "node"));
 
 if (win) {
-  copy(join(root, "desktop", "build", "windows", "x64", "runner", "Release"), join(stage, "desktop-app"));
+  const desktop = join(stage, "desktop-app");
+  copy(join(root, "desktop", "build", "windows", "x64", "runner", "Release"), desktop);
+  bundleWindowsRuntime(desktop);
   const mobile = join(stage, "mobile");
   mkdirSync(mobile);
   for (const file of ["README.md", "Start-MobileStation.ps1"]) copy(join(root, "mobile", file), join(mobile, file));
