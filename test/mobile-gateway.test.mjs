@@ -24,6 +24,10 @@ test("mobile commands cannot key the radio or select other devices", () => {
     command: "live", rig: "127.0.0.1:4532", rotator: "127.0.0.1:4533", noradId: 25544, vfo: "VFOA",
   });
   assert.deepEqual(stationCommand({ command: "live", rig: "192.0.2.1:4532" }), { command: "live" });
+  assert.deepEqual(stationCommand({ command: "announcementSchedule", requestId: 2,
+    satelliteIds: [25544], rig: true, rotator: true, ptt: true }), {
+    command: "announcementSchedule", requestId: 2, satelliteIds: [25544],
+  });
   assert.throws(() => stationCommand({ command: "saveObserver", latitudeDeg: 39.8 }), /observer coordinates/);
   assert.deepEqual(stationCommand({ command: "saveObserver", secondGrid: "FN31PR" }),
     { command: "saveObserver", observer: { secondGrid: "FN31PR" } });

@@ -22,6 +22,7 @@ import 'package:satellite_station/sky_plot.dart';
 import 'package:satellite_station/world_map_layers.dart';
 import 'package:satellite_station/world_plot.dart'
     show Basemap, MapProjection, MapView, WorldPlot;
+import 'package:shared_preferences/shared_preferences.dart';
 
 class TestConnection implements StationConnection {
   TestConnection({
@@ -127,6 +128,163 @@ class _TestFieldConnection extends LocalStationConnection {
 }
 
 void main() {
+  setUp(() => SharedPreferences.setMockInitialValues({}));
+
+  testWidgets(
+    'a desktop launch queues PTT-disabled split and displays both CAT readings',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final connection = TestConnection(
+        displayPreferences: {'useRotator': true},
+      );
+      await tester.pumpWidget(
+        StationApp(
+          connection: connection,
+          desktopCatRequest: (noradId: 25544, logPath: null),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final request = connection.sent
+          .where((message) => message['command'] == 'live')
+          .single;
+      expect(request['noradId'], 25544);
+      expect(request['splitCat'], isTrue);
+      expect(request['pttDisabled'], isTrue);
+      expect(request['rig'], '127.0.0.1:4532');
+      expect(request.containsKey('rotator'), isFalse);
+      connection.show({'type': 'phase', 'phase': 'waiting'});
+      final sample = {
+        'type': 'sample',
+        'beforeAos': true,
+        'azimuthDeg': 45,
+        'elevationDeg': -6,
+        'rxHz': 437800222,
+        'txHz': 145990222,
+        'cat': 437800111,
+        'catTx': 145990111,
+        'catVfo': 'VFOA',
+        'catTxVfo': 'VFOB',
+        'downlinkMode': 'FM',
+        'uplinkMode': 'FM',
+      };
+      connection.show(sample);
+      await tester.pumpAndSettle();
+      expect(find.text('437.800111 MHz'), findsOneWidget);
+      expect(find.text('145.990111 MHz'), findsOneWidget);
+      connection.show({
+        ...sample,
+        'cat': null,
+        'catTx': null,
+        'catRecovering': true,
+      });
+      await tester.pumpAndSettle();
+      expect(find.text('437.800222 MHz'), findsOneWidget);
+      expect(find.text('437.800111 MHz'), findsNothing);
+      expect(find.text('145.990111 MHz'), findsNothing);
+      expect(
+        find.byTooltip('Radio CAT readback unavailable'),
+        findsNWidgets(4),
+      );
+      connection.show({...sample, 'cat': 437800123, 'catTx': 145990123});
+      await tester.pumpAndSettle();
+      expect(find.text('437.800123 MHz'), findsOneWidget);
+      expect(find.text('145.990123 MHz'), findsOneWidget);
+      expect(
+        connection.sent.where((message) => message['command'] == 'live'),
+        hasLength(1),
+      );
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets(
+    'a satellite announcement rule schedules predictions while idle',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1280, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final connection = TestConnection();
+      await tester.pumpWidget(StationApp(connection: connection));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byTooltip('Pass announcements'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Before AOS'));
+      await tester.pumpAndSettle();
+      expect(find.text('10'), findsOneWidget);
+      await tester.tap(find.text('At AOS'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Save'));
+      await tester.pumpAndSettle();
+      await tester.pump(const Duration(seconds: 1));
+      final request = connection.sent.lastWhere(
+        (message) => message['command'] == 'announcementSchedule',
+      );
+      expect(request['satelliteIds'], [25544]);
+      expect(
+        connection.sent.any((message) => message['command'] == 'live'),
+        isFalse,
+      );
+      final preferences = await SharedPreferences.getInstance();
+      expect(
+        preferences.getString('passAnnouncements.25544'),
+        '[10,false,true]',
+      );
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('catalog visibility and Receive CAT survive relaunch', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final initial = TestConnection();
+    await tester.pumpWidget(StationApp(connection: initial));
+    await tester.pumpAndSettle();
+    expect(
+      find.byTooltip(
+        'The tracking engine is connected and ready to start a pass. '
+        'Check the Radio and Antenna rotator panels for hardware status.',
+      ),
+      findsOneWidget,
+    );
+    expect(
+      initial.sent.where((message) => message['command'] == 'upcoming'),
+      hasLength(1),
+    );
+    expect(find.text('Show visible satellites'), findsOneWidget);
+    await tester.tap(find.text('Receive CAT'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Show visible satellites'));
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(const SizedBox());
+
+    final restarted = TestConnection();
+    await tester.pumpWidget(StationApp(connection: restarted));
+    await tester.pumpAndSettle();
+    expect(
+      tester
+          .widget<SwitchListTile>(
+            find.widgetWithText(SwitchListTile, 'Receive CAT'),
+          )
+          .value,
+      isTrue,
+    );
+    expect(
+      restarted.sent.any((message) => message['command'] == 'live'),
+      isFalse,
+    );
+    expect(
+      tester
+          .widget<CheckboxListTile>(
+            find.widgetWithText(CheckboxListTile, 'Show visible satellites'),
+          )
+          .value,
+      isTrue,
+    );
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('speaks live pass boundaries and ignores replay and Stop pass', (
     tester,
   ) async {
@@ -266,7 +424,10 @@ void main() {
     await tester.tap(find.text('Track live'));
     await tester.pumpAndSettle();
     expect(service, [true]);
-    expect(bridge.sent.last['command'], 'live');
+    expect(
+      bridge.sent.where((message) => message['command'] == 'live'),
+      hasLength(1),
+    );
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
     tester.binding.handleAppLifecycleStateChanged(AppLifecycleState.paused);
@@ -289,13 +450,12 @@ void main() {
     final connection = TestConnection();
     await tester.pumpWidget(StationApp(connection: connection));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Upcoming AOS'));
-    await tester.pumpAndSettle();
 
     final now = DateTime.now().toUtc();
     void upcoming() {
-      final request = connection.sent.last;
-      expect(request['command'], 'upcoming');
+      final request = connection.sent.lastWhere(
+        (message) => message['command'] == 'upcoming',
+      );
       connection.show({
         'type': 'upcoming',
         'requestId': request['requestId'],
@@ -314,7 +474,10 @@ void main() {
 
     upcoming();
     await tester.pumpAndSettle();
-    expect(connection.sent.last['command'], 'upcoming');
+    expect(
+      connection.sent.where((message) => message['command'] == 'visible'),
+      isEmpty,
+    );
     await tester.tap(find.text('Show visible satellites'));
     await tester.pumpAndSettle();
     upcoming();
@@ -342,6 +505,218 @@ void main() {
     expect(find.text('SO-50 next pass'), findsOneWidget);
     final los = find.textContaining(RegExp(r'^LOS in '));
     expect(tester.widget<Text>(los).style?.color, const Color(0xFFFFD766));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('mode filters use saved presets across the three catalog tabs', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 900));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final connection = TestConnection(
+      issAlternatives: [
+        {
+          'id': 'aprs-uhf',
+          'name': 'ISS UHF APRS',
+          'downlinkHz': 437825000,
+          'downlinkMode': 'DATA-FM',
+        },
+        {
+          'id': 'aprs-vhf',
+          'name': 'ISS VHF APRS',
+          'downlinkHz': 145825000,
+          'downlinkMode': 'DATA-FM',
+        },
+      ],
+    );
+    await tester.pumpWidget(StationApp(connection: connection));
+    await tester.pumpAndSettle();
+    final iss = find.widgetWithText(ListTile, 'ISS FM voice repeater');
+    final linear = find.widgetWithText(ListTile, 'FO-29 linear transponder');
+    final sstv = find.widgetWithText(ListTile, 'SONATE-2 SSTV');
+    final now = DateTime.now().toUtc();
+    final predictions = [
+      {'noradId': 25544, 'name': 'ISS FM voice repeater'},
+      {'noradId': 24278, 'name': 'FO-29 linear transponder'},
+      {'noradId': 59112, 'name': 'SONATE-2 SSTV', 'downlinkMode': 'FM'},
+    ];
+    connection.show({
+      'type': 'upcoming',
+      'minimumElevation': 5,
+      'unavailable': 0,
+      'satellites': [
+        for (final satellite in predictions)
+          {
+            ...satellite,
+            'startsAt': now.add(const Duration(minutes: 20)).toIso8601String(),
+          },
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(iss, findsOneWidget);
+    expect(linear, findsOneWidget);
+    expect(sstv, findsOneWidget);
+    expect(find.byTooltip('Matched modes · FM voice'), findsNothing);
+
+    Future<void> toggleModes(List<String> modes) async {
+      await tester.tap(find.byKey(const ValueKey('satellite-mode-filter')));
+      await tester.pumpAndSettle();
+      for (final mode in modes) {
+        await tester.tap(find.widgetWithText(CheckboxListTile, mode));
+        await tester.pumpAndSettle();
+      }
+      await tester.tap(find.widgetWithText(FilledButton, 'Apply'));
+      await tester.pumpAndSettle();
+    }
+
+    final beforeFilter = connection.sent.length;
+    await toggleModes(['FM voice', 'Linear transponder']);
+    expect(connection.sent, hasLength(beforeFilter));
+    expect(iss, findsOneWidget);
+    expect(linear, findsOneWidget);
+    expect(sstv, findsNothing);
+    expect(find.text('Satellite modes · 2 selected'), findsOneWidget);
+    final matchIcon = find.descendant(
+      of: iss,
+      matching: find.byTooltip('Matched modes · FM voice'),
+    );
+    expect(matchIcon, findsOneWidget);
+    expect(
+      find.descendant(
+        of: linear,
+        matching: find.byTooltip('Matched modes · Linear transponder'),
+      ),
+      findsOneWidget,
+    );
+    final pointer = await tester.createGesture(kind: PointerDeviceKind.mouse);
+    await pointer.addPointer(location: tester.getCenter(matchIcon));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('Matched modes · FM voice', findRichText: true),
+      findsOneWidget,
+    );
+    await pointer.removePointer();
+    await tester.pumpAndSettle();
+    await toggleModes(['FM voice', 'Linear transponder', 'APRS']);
+    expect(connection.sent, hasLength(beforeFilter));
+    expect(iss, findsOneWidget);
+    expect(linear, findsNothing);
+    expect(find.byTooltip('Matched modes · APRS'), findsOneWidget);
+    expect(
+      find.text(
+        'Auto preset · UHF APRS · 437.825000 MHz (fallback) · No AMSAT heard report',
+      ),
+      findsOneWidget,
+    );
+
+    StationMessage heard(String band, Duration ago) => {
+      'name': 'ISS_[${band}_Digi]',
+      'displayName': 'ISS $band APRS',
+      'noradId': 25544,
+      'status': 'Heard',
+      'at': now.subtract(ago).toIso8601String(),
+    };
+    String heardTimestamp(Duration ago) {
+      final time = now.subtract(ago).toLocal();
+      final formatter = MaterialLocalizations.of(tester.element(iss));
+      final clock = formatter.formatTimeOfDay(
+        TimeOfDay.fromDateTime(time),
+        alwaysUse24HourFormat: true,
+      );
+      return '${formatter.formatShortDate(time)} $clock';
+    }
+
+    connection.show({
+      'type': 'amsatStatus',
+      'reports': [],
+      'lastHeard': [heard('UHF', const Duration(days: 2))],
+    });
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining(
+        'Auto preset · UHF APRS · 437.825000 MHz (fallback) · '
+        'AMSAT last heard ${heardTimestamp(const Duration(days: 2))}',
+      ),
+      findsOneWidget,
+    );
+    connection.show({
+      'type': 'amsatStatus',
+      'reports': [
+        heard('UHF', const Duration(hours: 2)),
+        heard('VHF', const Duration(minutes: 1)),
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining(
+        'Auto preset · VHF APRS · 145.825000 MHz · '
+        'AMSAT last heard ${heardTimestamp(const Duration(minutes: 1))}',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(iss);
+    await tester.pumpAndSettle();
+    final preview = connection.sent.lastWhere(
+      (message) => message['command'] == 'preview',
+    );
+    expect(preview['presetId'], 'aprs-vhf');
+    expect(preview, isNot(contains('rig')));
+    expect(
+      connection.sent.where((message) => message['command'] == 'live'),
+      isEmpty,
+    );
+    await tester.tap(find.text('Visible now'));
+    connection.show({
+      'type': 'visible',
+      'satellites': [
+        for (final satellite in predictions)
+          {...satellite, 'azimuthDeg': 120, 'elevationDeg': 30},
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(iss, findsOneWidget);
+    expect(linear, findsNothing);
+    await toggleModes(['APRS', 'Linear transponder']);
+    expect(iss, findsNothing);
+    expect(linear, findsOneWidget);
+    await tester.tap(find.text('Saved'));
+    await tester.pumpAndSettle();
+    expect(
+      find.text('No satellites match Linear transponder.'),
+      findsOneWidget,
+    );
+    await toggleModes(['Linear transponder', 'APRS']);
+    expect(iss, findsOneWidget);
+    expect(find.widgetWithText(ListTile, 'SO-50 FM'), findsNothing);
+    connection.show({
+      'type': 'amsatStatus',
+      'reports': [
+        heard('VHF', const Duration(hours: 2)),
+        heard('UHF', const Duration(minutes: 1)),
+      ],
+    });
+    await tester.pumpAndSettle();
+    expect(
+      find.textContaining(
+        'Auto preset · UHF APRS · 437.825000 MHz · '
+        'AMSAT last heard ${heardTimestamp(const Duration(minutes: 1))}',
+      ),
+      findsOneWidget,
+    );
+    await tester.tap(iss);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Track live'));
+    await tester.pumpAndSettle();
+    final live = connection.sent.lastWhere(
+      (message) => message['command'] == 'live',
+    );
+    expect(live['presetId'], 'aprs-uhf');
+    await toggleModes(['FM voice', 'Linear transponder']);
+    await tester.pumpWidget(const SizedBox());
+
+    await tester.pumpWidget(StationApp(connection: TestConnection()));
+    await tester.pumpAndSettle();
+    expect(find.text('Satellite modes · 3 selected'), findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -431,7 +806,13 @@ void main() {
 
     await tester.tap(tab('Satellites'));
     await tester.pumpAndSettle();
-    expect(find.text('Upcoming AOS'), findsOneWidget);
+    expect(find.text('Show visible satellites'), findsOneWidget);
+    expect(
+      connection.sent.any((message) => message['command'] == 'upcoming'),
+      isTrue,
+    );
+    await tester.tap(find.text('Saved'));
+    await tester.pumpAndSettle();
     await tester.tap(find.text('SO-50 FM'));
     await tester.pumpAndSettle();
     expect(tester.widget<NavigationBar>(navigation).selectedIndex, 0);
@@ -476,7 +857,7 @@ void main() {
     expect(find.text('Calculating AOS and LOS…'), findsOneWidget);
     expect(
       connection.sent.map((message) => message['command']),
-      unorderedEquals(['orbitStatus', 'preview']),
+      unorderedEquals(['orbitStatus', 'preview', 'upcoming']),
     );
     final preview = connection.sent.lastWhere((m) => m['command'] == 'preview');
     final start = DateTime.now().toUtc().add(const Duration(minutes: 5));
@@ -495,7 +876,15 @@ void main() {
     });
     await tester.pumpAndSettle();
     expect(find.text('Calculating AOS and LOS…'), findsNothing);
-    expect(find.text('437.802000 MHz'), findsOneWidget);
+    final comparison = find.byKey(const ValueKey('pass-readbacks'));
+    expect(
+      find.descendant(of: comparison, matching: find.text('437.802000')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(of: comparison, matching: find.text('RX MHz')),
+      findsOneWidget,
+    );
     await tester.ensureVisible(find.text('Track live'));
     expect(
       tester
@@ -514,10 +903,9 @@ void main() {
       find.descendant(of: navigation, matching: find.text('Satellites')),
     );
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Upcoming AOS'));
-    await tester.pumpAndSettle();
-    final upcoming = connection.sent.last;
-    expect(upcoming['command'], 'upcoming');
+    final upcoming = connection.sent.singleWhere(
+      (message) => message['command'] == 'upcoming',
+    );
     connection.show({'type': 'stationControl', 'allowed': false});
     connection.show({
       'type': 'upcoming',
@@ -1009,6 +1397,7 @@ void main() {
     expect(find.widgetWithText(FilterChip, 'Day/night'), findsNothing);
     final options = find.text('Map options');
     await tester.ensureVisible(options);
+    await tester.pumpAndSettle();
     await tester.tap(options);
     await tester.pumpAndSettle();
 
@@ -1528,7 +1917,10 @@ void main() {
       });
       await tester.pumpAndSettle();
       expect(find.textContaining('Grid DN70EC'), findsOneWidget);
-      expect(bridge.sent.last['command'], 'preview');
+      expect(
+        bridge.sent.reversed.take(2).map((message) => message['command']),
+        unorderedEquals(['preview', 'upcoming']),
+      );
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -1580,6 +1972,8 @@ void main() {
       addTearDown(tester.view.resetDevicePixelRatio);
       final bridge = TestConnection();
       await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Saved'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('Track live'));
       await tester.pumpAndSettle();
@@ -1644,8 +2038,10 @@ void main() {
         'Keps · CelesTrak · Epoch 2026-12-11 16:15:22 UTC',
       );
       expect(currentEpoch, findsOneWidget);
-      expect(find.text('RX frequency · FM'), findsOneWidget);
-      expect(find.text('TX estimate · FM'), findsOneWidget);
+      final comparison = find.byKey(const ValueKey('pass-readbacks'));
+      Finder inComparison(String text) =>
+          find.descendant(of: comparison, matching: find.text(text));
+      expect(inComparison('FM'), findsNWidgets(2));
       expect(find.text('Stop pass'), findsOneWidget);
       bridge.show({'type': 'done', 'stopped': false});
       await tester.pumpAndSettle();
@@ -1662,8 +2058,8 @@ void main() {
         find.text('Keps · AMSAT · Epoch 2026-12-11 15:34:56 UTC'),
         findsOneWidget,
       );
-      expect(find.text('RX frequency · USB'), findsOneWidget);
-      expect(find.text('TX estimate · LSB'), findsOneWidget);
+      expect(inComparison('USB'), findsOneWidget);
+      expect(inComparison('LSB'), findsOneWidget);
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -1698,7 +2094,10 @@ void main() {
         'cableWrap': cable,
       });
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Confirm untwisted heading'));
+      final confirmHeading = find.text('Confirm untwisted heading');
+      await tester.ensureVisible(confirmHeading);
+      await tester.pumpAndSettle();
+      await tester.tap(confirmHeading);
       await tester.pumpAndSettle();
       await tester.tap(find.text('Confirm reference'));
       await tester.pumpAndSettle();
@@ -1747,6 +2146,18 @@ void main() {
     expect(tester.widget<SwitchListTile>(rotator).value, isTrue);
     expect(tester.widget<FilledButton>(track).onPressed, isNull);
     expect(bridge.sent.where((event) => event['command'] == 'live'), isEmpty);
+    final withoutRotator = find.text('Track without rotator');
+    await tester.ensureVisible(withoutRotator);
+    await tester.pumpAndSettle();
+    await tester.tap(withoutRotator);
+    await tester.pumpAndSettle();
+    final live = bridge.sent.singleWhere(
+      (message) => message['command'] == 'live',
+    );
+    expect(live.containsKey('rotator'), isFalse);
+    bridge.show({'type': 'done', 'stopped': true});
+    await tester.pumpAndSettle();
+    expect(tester.widget<SwitchListTile>(rotator).value, isTrue);
     final savedRotatorValues = bridge.sent
         .where((event) => event['command'] == 'saveRotatorPreference')
         .map((event) => event['useRotator']);
@@ -1767,8 +2178,10 @@ void main() {
     expect(savedRotatorValues, [false, true]);
     await tester.tap(track);
     await tester.pumpAndSettle();
-    expect(bridge.sent.last['command'], 'live');
-    expect(bridge.sent.last['rotator'], '127.0.0.1:4533');
+    final pointingPass = bridge.sent.lastWhere(
+      (message) => message['command'] == 'live',
+    );
+    expect(pointingPass['rotator'], '127.0.0.1:4533');
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -1781,6 +2194,8 @@ void main() {
     addTearDown(tester.view.resetDevicePixelRatio);
     final bridge = TestConnection();
     await tester.pumpWidget(StationApp(connection: bridge));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Saved'));
     await tester.pumpAndSettle();
     expect(
       bridge.sent.firstWhere((event) => event['command'] == 'orbitStatus'),
@@ -1928,6 +2343,8 @@ void main() {
     final bridge = TestConnection();
     await tester.pumpWidget(StationApp(connection: bridge));
     await tester.pumpAndSettle();
+    await tester.tap(find.text('Saved'));
+    await tester.pumpAndSettle();
     expect(
       bridge.sent.where((r) => r['command'] == 'monitorAmsatStatus'),
       hasLength(1),
@@ -1960,23 +2377,29 @@ void main() {
     final issModes = find.text(
       'ISS modes (AMSAT) · FM voice heard · UHF APRS not heard',
     );
-    expect(find.text('AMSAT · Heard'), findsOneWidget);
+    Finder reportIcon(String prefix) => find.byWidgetPredicate(
+      (widget) =>
+          widget is Tooltip && widget.message?.startsWith(prefix) == true,
+    );
+    expect(reportIcon('AMSAT · Heard'), findsOneWidget);
     expect(issModes, findsOneWidget);
     final modeSpans =
         (tester.widget<Text>(issModes).textSpan! as TextSpan).children!;
     expect((modeSpans[0] as TextSpan).style!.color, const Color(0xFF8BE3A2));
     expect((modeSpans[2] as TextSpan).style!.color, const Color(0xFFFF8A88));
-    expect(find.text('AMSAT · No report in 24 h'), findsOneWidget);
+    expect(find.byTooltip('AMSAT · No report in 24 h'), findsOneWidget);
 
     await tester.tap(find.text('SO-50 FM'));
     await tester.pumpAndSettle();
-    expect(find.text('AMSAT · No report in 24 h'), findsNWidgets(2));
+    expect(find.byTooltip('AMSAT · No report in 24 h'), findsOneWidget);
+    expect(find.text('AMSAT · No report in 24 h'), findsOneWidget);
     expect(issModes, findsNothing);
 
     bridge.show({'type': 'amsatStatus', 'reports': reports, 'failed': true});
     await tester.pumpAndSettle();
-    expect(find.text('AMSAT (cached) · Heard'), findsOneWidget);
-    expect(find.text('AMSAT · Status unavailable'), findsNWidgets(2));
+    expect(reportIcon('AMSAT (cached) · Heard'), findsOneWidget);
+    expect(find.byTooltip('AMSAT · Status unavailable'), findsOneWidget);
+    expect(find.text('AMSAT · Status unavailable'), findsOneWidget);
 
     await tester.tap(find.text('Upcoming AOS'));
     await tester.pumpAndSettle();
@@ -1994,10 +2417,11 @@ void main() {
     });
     bridge.show({'type': 'amsatStatus', 'reports': reports});
     await tester.pumpAndSettle();
-    expect(issModes, findsOneWidget);
+    expect(issModes, findsNothing);
+    expect(reportIcon('ISS modes (AMSAT)\nFM voice · Heard'), findsOneWidget);
     await tester.tap(find.text('ISS FM voice repeater'));
     await tester.pumpAndSettle();
-    expect(issModes, findsNWidgets(2));
+    expect(issModes, findsOneWidget);
     await tester.pumpWidget(const SizedBox());
   });
 
@@ -2012,6 +2436,8 @@ void main() {
         displayPreferences: {'heardOnly': true, 'heardHours': 48},
       );
       await tester.pumpWidget(StationApp(connection: bridge));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Saved'));
       await tester.pumpAndSettle();
       final filter = find.text('Heard · 48 h');
       expect(filter, findsOneWidget);
@@ -2171,7 +2597,7 @@ void main() {
   );
 
   testWidgets(
-    'the satellite panel contains five readouts above the side-by-side hardware panels',
+    'antenna and radio readings line up under their satellite predictions',
     (tester) async {
       tester.view.physicalSize = const Size(1280, 800);
       tester.view.devicePixelRatio = 1;
@@ -2183,31 +2609,64 @@ void main() {
       final observer = find.text(
         'Observer · 39.7392° N, 104.9903° W · Grid DM79MR',
       );
-      expect(observer, findsOneWidget);
+      expect(observer, findsNothing);
       final heading = find.text('Antenna rotator');
-      final radio = find.text('Radio');
+      final radio = find.descendant(
+        of: find.byWidgetPredicate(
+          (widget) => widget is Semantics && widget.properties.header == true,
+        ),
+        matching: find.text('Radio'),
+      );
       final panel = find.byKey(const ValueKey('selected-satellite-panel'));
       for (final readout in [
         'Azimuth',
         'Elevation',
         'Distance',
-        'RX frequency · FM',
-        'TX estimate · FM',
+        'RX frequency',
+        'TX frequency',
+        'Satellite',
+        'Station',
       ]) {
         expect(
           find.descendant(of: panel, matching: find.text(readout)),
           findsOneWidget,
         );
       }
+      for (final (panelKey, stationReadback) in [
+        ('desktop-rotator-panel', heading),
+        ('desktop-radio-panel', radio),
+      ]) {
+        expect(
+          tester.getBottomLeft(stationReadback).dy,
+          lessThanOrEqualTo(
+            tester.getTopLeft(find.byKey(ValueKey(panelKey))).dy,
+          ),
+        );
+      }
       expect(
         tester.getTopLeft(heading).dy,
-        greaterThan(tester.getBottomLeft(panel).dy),
+        greaterThan(
+          tester.getBottomLeft(find.byKey(const ValueKey('pass-map-panel'))).dy,
+        ),
       );
       expect(tester.getTopLeft(radio).dy, tester.getTopLeft(heading).dy);
       expect(
         tester.getTopLeft(radio).dx,
         greaterThan(tester.getTopLeft(heading).dx),
       );
+      final comparisonTable = tester.widget<Table>(
+        find.descendant(
+          of: find.byKey(const ValueKey('pass-readbacks')),
+          matching: find.byType(Table),
+        ),
+      );
+      final satelliteTint =
+          comparisonTable.children[1].decoration as BoxDecoration;
+      final stationTint =
+          comparisonTable.children[2].decoration as BoxDecoration;
+      expect(satelliteTint.color, isNotNull);
+      expect(stationTint.color, isNotNull);
+      expect(satelliteTint.color, isNot(stationTint.color));
       final request = bridge.sent.firstWhere(
         (r) => r['command'] == 'monitorRotator',
       );
@@ -2218,14 +2677,81 @@ void main() {
         'azimuthDeg': 45,
         'elevationDeg': 20,
       };
+      final preview = bridge.sent.firstWhere((r) => r['command'] == 'preview');
+      final rig = bridge.sent.firstWhere(
+        (r) => r['command'] == 'monitorRigctld',
+      );
+      bridge.show({
+        'type': 'preview',
+        'requestId': preview['requestId'],
+        'azimuthDeg': 44,
+        'elevationDeg': 21,
+        'rxHz': 437792800,
+        'txHz': 145992400,
+        'rangeKm': 1916,
+      });
+      bridge.show({
+        'type': 'radioStatus',
+        'requestId': rig['requestId'],
+        'status': {
+          'activeVfo': 'VFOA',
+          'txVfo': 'VFOB',
+          'split': true,
+          'vfos': [
+            {'vfo': 'VFOA', 'frequencyHz': 437792854, 'mode': 'FM'},
+            {'vfo': 'VFOB', 'frequencyHz': 145992394, 'mode': 'FM'},
+          ],
+        },
+      });
       bridge.show(position);
       await tester.pumpAndSettle();
-      final antenna = find.text('Antenna position · 45.0° az, 20.0° el');
-      expect(antenna, findsOneWidget);
-      expect(tester.getTopLeft(antenna).dx, tester.getTopLeft(heading).dx);
+      for (final width in [1280.0, 1024.0]) {
+        tester.view.physicalSize = Size(width, 800);
+        await tester.pumpAndSettle();
+        final satelliteLabel = find.byKey(const ValueKey('pass-row-satellite'));
+        final stationLabel = find.byKey(const ValueKey('pass-row-station'));
+        final distanceCell = find.byKey(const ValueKey('pass-distance'));
+        for (final label in [satelliteLabel, stationLabel]) {
+          final box =
+              tester.widget<Container>(label).decoration as BoxDecoration;
+          expect(box.border, isNotNull);
+          expect(
+            tester.getTopRight(label).dx,
+            lessThan(tester.getTopLeft(find.text('44.0°')).dx),
+          );
+        }
+        expect(
+          tester.getTopLeft(distanceCell).dx,
+          greaterThan(tester.getTopLeft(find.text('145.992394 MHz')).dx),
+        );
+        expect(
+          tester.getRect(distanceCell).top,
+          lessThanOrEqualTo(tester.getRect(satelliteLabel).top),
+        );
+        expect(
+          tester.getRect(distanceCell).bottom,
+          greaterThanOrEqualTo(tester.getRect(stationLabel).bottom),
+        );
+        expect(find.text('1916 km'), findsOneWidget);
+        for (final (prediction, reading) in [
+          ('44.0°', '45.0°'),
+          ('21.0°', '20.0°'),
+          ('437.792800 MHz', '437.792854 MHz'),
+          ('145.992400 MHz', '145.992394 MHz'),
+        ]) {
+          final predicted = tester.getBottomLeft(find.text(prediction));
+          final actual = tester.getTopLeft(find.text(reading));
+          expect(actual.dx, closeTo(predicted.dx, 0.1));
+          expect(actual.dy, greaterThan(predicted.dy));
+        }
+      }
+      tester.view.physicalSize = const Size(1280, 800);
+      await tester.pumpAndSettle();
       bridge.show({...position, 'model': 'GS-232B', 'modelId': 603});
       await tester.pumpAndSettle();
-      final model = find.text('GS-232B · Model 603');
+      final model = find.text('GS-232B · Model 603', skipOffstage: false);
+      await tester.ensureVisible(model);
+      await tester.pumpAndSettle();
       expect(tester.widget<Text>(model).style?.decoration, isNull);
       await tester.longPress(model);
       await tester.pumpAndSettle();
@@ -2236,6 +2762,8 @@ void main() {
       await tester.pumpAndSettle();
       final homeButton = find.widgetWithText(TextButton, 'Return Home');
       expect(tester.widget<TextButton>(homeButton).onPressed, isNotNull);
+      await tester.ensureVisible(homeButton);
+      await tester.pumpAndSettle();
       await tester.tap(homeButton);
       expect(bridge.sent.last, {'command': 'rotatorHome'});
       bridge.show({
@@ -2244,8 +2772,9 @@ void main() {
         'atHome': true,
       });
       await tester.pumpAndSettle();
-      final homePosition = find.text(
-        'Antenna position · 0.0° az, 0.0° el · Home',
+      final homePosition = find.descendant(
+        of: find.byKey(const ValueKey('pass-readbacks')),
+        matching: find.text('Home'),
       );
       expect(homePosition, findsOneWidget);
       expect(find.textContaining('Rotator at home'), findsNothing);
@@ -2253,10 +2782,7 @@ void main() {
       expect(bridge.sent.any((r) => r['command'] == 'live'), isFalse);
       bridge.show({...position, 'azimuthDeg': 46});
       await tester.pumpAndSettle();
-      expect(
-        find.text('Antenna position · 46.0° az, 20.0° el'),
-        findsOneWidget,
-      );
+      expect(find.text('46.0°'), findsOneWidget);
       expect(homePosition, findsNothing);
       bridge.show({
         'type': 'rotatorPosition',
@@ -2265,7 +2791,191 @@ void main() {
       });
       await tester.pumpAndSettle();
       expect(find.text('Antenna position unavailable'), findsOneWidget);
-      expect(find.text('Antenna position · 46.0° az, 20.0° el'), findsNothing);
+      expect(find.text('46.0°'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
+
+  testWidgets('desktop panels dock side by side and resize independently', (
+    tester,
+  ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 1050));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final satellite = find.byKey(const ValueKey('selected-satellite-panel'));
+    final map = find.byKey(const ValueKey('pass-map-panel'));
+    final controls = find.byKey(const ValueKey('desktop-controls-panel'));
+    final rotator = find.byKey(const ValueKey('desktop-rotator-panel'));
+    final radio = find.byKey(const ValueKey('desktop-radio-panel'));
+    double top(Finder panel) => tester.getTopLeft(panel).dy;
+    double left(Finder panel) => tester.getTopLeft(panel).dx;
+    Future<void> dock(String name, Offset destination) async {
+      final titleBar = tester.getRect(find.byTooltip('Drag $name'));
+      final origin = Offset(titleBar.right - 10, titleBar.center.dy);
+      final drag = await tester.startGesture(
+        origin,
+        kind: PointerDeviceKind.mouse,
+      );
+      await drag.moveTo(Offset.lerp(origin, destination, .5)!);
+      await tester.pump();
+      await drag.moveTo(destination);
+      await tester.pump();
+      await drag.up();
+      await tester.pumpAndSettle();
+    }
+
+    await tester.pumpWidget(StationApp(connection: TestConnection()));
+    await tester.pumpAndSettle();
+    expect(top(satellite), lessThan(top(map)));
+    expect(top(map), top(controls));
+    expect(top(map), lessThan(top(rotator)));
+    expect(top(rotator), top(radio));
+
+    await dock('Radio', Offset(left(map) + 10, tester.getCenter(map).dy));
+    expect(top(radio), top(map));
+    expect(left(radio), lessThan(left(map)));
+    expect(top(rotator), greaterThan(top(map)));
+
+    final mapRect = tester.getRect(map);
+    await dock('Pass controls', Offset(mapRect.center.dx, mapRect.bottom - 8));
+    expect(top(radio), top(map));
+    expect(top(controls), greaterThan(mapRect.top));
+    expect(top(controls), lessThan(top(rotator)));
+
+    final defaultMap = tester.getSize(map);
+    final controlsSize = tester.getSize(controls);
+    final resize = find.byTooltip('Resize Map');
+    await tester.ensureVisible(resize);
+    await tester.pumpAndSettle();
+    await tester.drag(resize, const Offset(-70, 125));
+    await tester.pumpAndSettle();
+    final resizedMap = tester.getSize(map);
+    expect(resizedMap.width, lessThan(defaultMap.width - 40));
+    expect(resizedMap.height, greaterThan(defaultMap.height + 60));
+    expect(tester.getSize(controls), controlsSize);
+    final world = find.text('World map');
+    await tester.ensureVisible(world);
+    await tester.pumpAndSettle();
+    await tester.tap(world);
+    await tester.pumpAndSettle();
+    expect(tester.getSize(map), resizedMap);
+    expect(tester.widget<WorldPlot>(find.byType(WorldPlot)).fillHeight, isTrue);
+    await tester.tap(find.text('Sky plot'));
+    await tester.pumpAndSettle();
+
+    final divider = find.byTooltip('Resize satellite list');
+    final defaultDividerX = tester.getCenter(divider).dx;
+    await tester.drag(divider, const Offset(35, 0));
+    await tester.pumpAndSettle();
+    final resizedDividerX = tester.getCenter(divider).dx;
+    expect(resizedDividerX, greaterThan(defaultDividerX + 15));
+    final mapWithWiderSidebar = tester.getSize(map);
+
+    await tester.pumpWidget(const SizedBox());
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(StationApp(connection: TestConnection()));
+    await tester.pumpAndSettle();
+    expect(top(satellite), lessThan(top(map)));
+    expect(top(radio), top(map));
+    expect(left(radio), lessThan(left(map)));
+    expect(top(controls), lessThan(top(rotator)));
+    expect(tester.getSize(map), mapWithWiderSidebar);
+    expect(tester.getCenter(divider).dx, resizedDividerX);
+
+    await tester.tap(find.text('Reset layout'));
+    await tester.pumpAndSettle();
+    expect(top(satellite), lessThan(top(map)));
+    expect(top(map), top(controls));
+    expect(top(map), lessThan(top(rotator)));
+    expect(top(rotator), top(radio));
+    expect(tester.getCenter(divider).dx, defaultDividerX);
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets(
+    'satellite sidebar docks on either side and resets from the header',
+    (tester) async {
+      var windowWidth = 1280.0;
+      await tester.binding.setSurfaceSize(Size(windowWidth, 900));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final sidebar = find.byKey(const ValueKey('desktop-satellite-sidebar'));
+      final workspace = find.byKey(const ValueKey('desktop-operations'));
+      final title = find.byTooltip('Drag Satellites to either side');
+
+      Future<void> moveSidebar(String side) async {
+        final bounds = tester.getRect(title);
+        final start = Offset(bounds.right - 6, bounds.center.dy);
+        final drag = await tester.startGesture(
+          start,
+          kind: PointerDeviceKind.mouse,
+        );
+        // A quick release at the window edge must work before the next frame.
+        await drag.moveTo(
+          Offset(side == 'right' ? windowWidth - 1 : 1, start.dy),
+        );
+        await drag.up();
+        await tester.pumpAndSettle();
+      }
+
+      await tester.pumpWidget(StationApp(connection: TestConnection()));
+      await tester.pumpAndSettle();
+      final defaultWidth = tester.getSize(sidebar).width;
+      expect(tester.getSize(title).width, greaterThan(defaultWidth - 32));
+      expect(
+        tester.getTopLeft(sidebar).dx,
+        lessThan(tester.getTopLeft(workspace).dx),
+      );
+      await moveSidebar('right');
+      expect(
+        tester.getTopLeft(sidebar).dx,
+        greaterThan(tester.getTopLeft(workspace).dx),
+      );
+      expect(tester.getSize(sidebar).width, defaultWidth);
+
+      await tester.drag(
+        find.byTooltip('Resize satellite list'),
+        const Offset(-36, 0),
+      );
+      await tester.pumpAndSettle();
+      final largerWidth = tester.getSize(sidebar).width;
+      expect(largerWidth, greaterThan(defaultWidth));
+      await moveSidebar('left');
+      expect(
+        tester.getTopLeft(sidebar).dx,
+        lessThan(tester.getTopLeft(workspace).dx),
+      );
+      expect(tester.getSize(sidebar).width, largerWidth);
+      await moveSidebar('right');
+
+      await tester.pumpWidget(const SizedBox());
+      await tester.pumpAndSettle();
+      await tester.pumpWidget(StationApp(connection: TestConnection()));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(sidebar).dx,
+        greaterThan(tester.getTopLeft(workspace).dx),
+      );
+      expect(tester.getSize(sidebar).width, largerWidth);
+      await tester.tap(find.text('Reset layout'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(sidebar).dx,
+        lessThan(tester.getTopLeft(workspace).dx),
+      );
+      expect(tester.getSize(sidebar).width, defaultWidth);
+
+      windowWidth = 700;
+      await tester.binding.setSurfaceSize(Size(windowWidth, 900));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Show satellites'));
+      await tester.pumpAndSettle();
+      await moveSidebar('right');
+      windowWidth = 1280;
+      await tester.binding.setSurfaceSize(Size(windowWidth, 900));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(sidebar).dx,
+        greaterThan(tester.getTopLeft(workspace).dx),
+      );
       await tester.pumpWidget(const SizedBox());
     },
   );
@@ -2273,6 +2983,8 @@ void main() {
   testWidgets('daemon disconnects warn on the relevant readouts and clear', (
     tester,
   ) async {
+    await tester.binding.setSurfaceSize(const Size(1280, 800));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
     final bridge = TestConnection();
     await tester.pumpWidget(StationApp(connection: bridge));
     await tester.pumpAndSettle();
@@ -2293,7 +3005,7 @@ void main() {
       'message': 'rotctld unavailable',
     });
     await tester.pumpAndSettle();
-    expect(find.byTooltip('rigctld is unreachable'), findsNWidgets(2));
+    expect(find.byTooltip('Radio CAT readback unavailable'), findsNWidgets(4));
     expect(
       tester
           .widget<Text>(find.text('Antenna position unavailable'))
@@ -2306,7 +3018,10 @@ void main() {
       const Color(0xFFFF8A88),
     );
     expect(find.text('Configure rotctld'), findsOneWidget);
-    await tester.tap(find.text('Configure rigctld'));
+    final configureRig = find.text('Configure rigctld');
+    await tester.ensureVisible(configureRig);
+    await tester.pumpAndSettle();
+    await tester.tap(configureRig);
     await tester.pumpAndSettle();
     expect(find.text('Test rigctld connection'), findsOneWidget);
     await tester.tap(find.text('Cancel'));
@@ -2340,10 +3055,10 @@ void main() {
       },
     });
     await tester.pumpAndSettle();
-    expect(find.byTooltip('rigctld is unreachable'), findsNothing);
-    expect(find.text('Antenna position · 45.0° az, 20.0° el'), findsOneWidget);
-    expect(find.text('VFO A · 437.792854 MHz · FM · RX'), findsOneWidget);
-    expect(find.text('VFO B · 145.992394 MHz · FM · TX'), findsOneWidget);
+    expect(find.byTooltip('Radio CAT readback unavailable'), findsNothing);
+    expect(find.text('45.0°'), findsOneWidget);
+    expect(find.text('437.792854 MHz'), findsOneWidget);
+    expect(find.text('145.992394 MHz'), findsOneWidget);
     expect(find.text('Split · On'), findsOneWidget);
     for (final (label, daemon) in [
       ('GS-232B · Model 603', 'rotctld'),
@@ -2351,6 +3066,7 @@ void main() {
     ]) {
       final model = find.widgetWithText(TextButton, label);
       await tester.ensureVisible(model);
+      await tester.pumpAndSettle();
       await tester.tap(model);
       await tester.pumpAndSettle();
       expect(find.text('Test $daemon connection'), findsOneWidget);
@@ -2421,8 +3137,10 @@ void main() {
       'cableWrap': cable,
     });
     await tester.pumpAndSettle();
-    await tester.ensureVisible(find.text('Return Home'));
-    await tester.tap(find.text('Return Home'));
+    final returnHome = find.text('Return Home', skipOffstage: false);
+    await tester.ensureVisible(returnHome);
+    await tester.pumpAndSettle();
+    await tester.tap(returnHome);
     expect(bridge.sent.last, {'command': 'rotatorHome'});
     bridge.show({
       'type': 'rotatorHome',
@@ -2547,8 +3265,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining(RegExp(r'^LOS in ')), findsOneWidget);
       final before = find.textContaining('Max elevation 47.3° · ');
-      final peakText = tester.widget<Text>(before).textSpan! as TextSpan;
-      expect(peakText.children!.first.style!.color, const Color(0xFF80D987));
+      final peakText = tester.widget<Text>(before);
+      expect(peakText.style!.color, const Color(0xFF80D987));
       expect(find.text('Max elevation ≥43.3°'), findsOneWidget);
       final marker = find.byTooltip(so50Tooltip);
       expect(marker, findsOneWidget);
@@ -2806,7 +3524,7 @@ void main() {
       buildNumber: '25',
       buildSignature: '',
     );
-    tester.view.physicalSize = const Size(1050, 800);
+    tester.view.physicalSize = const Size(1500, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
@@ -2822,15 +3540,16 @@ void main() {
     addTearDown(() => messenger.setMockMethodCallHandler(windowChannel, null));
     await tester.pumpWidget(StationApp(connection: bridge));
     await tester.pumpAndSettle();
-    await tester.tap(find.text('Upcoming AOS'));
-    await tester.pumpAndSettle();
-    expect(bridge.sent.last['command'], 'upcoming');
-    expect(bridge.sent.last['minimumElevation'], 5);
+    final initialRequest = bridge.sent.singleWhere(
+      (message) => message['command'] == 'upcoming',
+    );
+    expect(initialRequest['minimumElevation'], 5);
     expect(find.text('Predicting acquisition times…'), findsOneWidget);
     final now = DateTime.now().toUtc();
     final aos = now.add(const Duration(minutes: 40)).toIso8601String();
     bridge.show({
       'type': 'upcoming',
+      'requestId': initialRequest['requestId'],
       'minimumElevation': 5,
       'unavailable': 0,
       'satellites': [
@@ -2854,10 +3573,16 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('Local time'), findsOneWidget);
     expect(find.textContaining(RegExp(r'^AOS \w{3} ')), findsNWidgets(2));
-    expect(find.text('Max elevation 47.3° · Duration 8m 14s'), findsOneWidget);
+    expect(find.text('Max elevation 47.3°'), findsOneWidget);
     expect(find.text('AOS reached'), findsOneWidget);
     final countdown = find.textContaining(RegExp(r'^in \d+m \d+s$'));
     expect(countdown, findsOneWidget);
+    final duration = find.text('Duration 8m 14s');
+    expect(duration, findsOneWidget);
+    final countdownPosition = tester.getTopLeft(countdown);
+    final durationPosition = tester.getTopLeft(duration);
+    expect(durationPosition.dy, closeTo(countdownPosition.dy, 1));
+    expect(durationPosition.dx, greaterThan(countdownPosition.dx));
     final before = tester.widget<Text>(countdown).data;
     await tester.runAsync(
       () => Future<void>.delayed(const Duration(milliseconds: 1100)),
@@ -2908,13 +3633,19 @@ void main() {
     expect(labels[3].data, startsWith('LOS '));
     expect(labels[0].style!.color, const Color(0xFF8BE3A2));
     expect(labels[2].style!.color, const Color(0xFF8BE3A2));
-    expect(labels[3].style!.color, const Color(0xFFFFD766));
+    expect(labels[3].style!.color, const Color(0xFFA4B6C7));
     expect(find.text('Local time'), findsNothing);
+    expect(titles.last, 'Satellite Station 0.3.15');
+    final location = find.byKey(const ValueKey('header-observer-location'));
     expect(
-      titles.last,
-      'Satellite Station 0.3.15 · 39.7392° N, 104.9903° W · Grid DM79MR · '
-      'SO-50 FM · RX 436.796234 MHz · TX 145.849532 MHz',
+      tester.widget<Text>(location).data,
+      '39.7392° N, 104.9903° W · Grid DM79MR',
     );
+    expect(
+      tester.getTopLeft(location).dx,
+      greaterThan(tester.getTopRight(find.text('Satellite Station')).dx),
+    );
+    final titleUpdates = titles.length;
     bridge.show({
       'type': 'preview',
       'requestId': request['requestId'],
@@ -2932,7 +3663,15 @@ void main() {
     expect(find.textContaining(RegExp(r'^AOS in ')), findsNothing);
     expect(find.textContaining(RegExp(r'^LOS in ')), findsOneWidget);
     expect(find.text('Duration 6m 0s'), findsOneWidget);
-    expect(titles.last, endsWith('RX 436.796235 MHz · TX 145.849531 MHz'));
+    final losTimestamp = find.textContaining(
+      RegExp(r'^LOS .+ \d\d:\d\d:\d\d \S+$'),
+    );
+    expect(
+      tester.widget<Text>(losTimestamp).style!.color,
+      const Color(0xFFFFD766),
+    );
+    expect(titles, hasLength(titleUpdates));
+    await tester.ensureVisible(find.text('Track live'));
     await tester.tap(find.text('Track live'));
     await tester.pumpAndSettle();
     final live = bridge.sent.lastWhere(

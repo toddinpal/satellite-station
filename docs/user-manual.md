@@ -43,6 +43,8 @@ Select **Use device location** to fill latitude and longitude from the current d
 
 The desktop window title shows the installed software version. Open **Station settings → Updates** to see the version and build number, check GitHub for the latest published release, or open its download link. After a successful check, the link opens the matching platform package when available.
 
+At startup, Satellite Station checks GitHub in the background and prompts the first time it sees a newer release. **Download update** opens the published download. **Skip this version** suppresses future prompts for that release on this device. The manual update check remains available in **Updates**.
+
 On Android, tap **Updates** on the pairing screen or in the **Station** tab to see the installed version and check for the latest published APK. Open the downloaded APK to install the update.
 
 ### Connect Hamlib
@@ -63,7 +65,15 @@ When connected, select the model link in the **Radio** or **Antenna rotator** pa
 ### Choose a satellite and preset
 
 - **Saved** lists the presets in your station profile. **Visible now** lists satellites above your elevation threshold. In that tab, click a marker on the sky plot to select it.
-- **Upcoming AOS** lists predicted acquisition times. Turn on **Show visible satellites** to see active passes above the future passes. Visible rows show a yellow LOS countdown. Click a row to preview that satellite's current position and Doppler estimates.
+- **Upcoming AOS** lists predicted acquisition times and shows pass duration beside the countdown. Turn on **Show visible satellites** to see active passes above the future passes. Visible rows show a yellow LOS countdown. Click a row to preview that satellite's current position and Doppler estimates.
+
+Use **Satellite modes** below the tabs to narrow all three lists. A satellite appears if its default mode or any saved preset matches a checked mode. Hover over the filter icon in a row, or long-press it on touchscreens, to see which modes matched. The signal icon opens the AMSAT report tooltip. Use **Show all** to clear the filter. The app remembers your choices across restarts.
+
+When you select a satellite whose default preset is outside the filter, the app chooses a matching saved preset. When **APRS** is checked, the ISS row shows which APRS band it will select, its nominal receive frequency, and the band's last-heard time from AMSAT when available. The app uses the band most recently reported heard by AMSAT. If neither band has a recent heard report, the row labels the saved choice as a fallback, favoring UHF when available. Review or change that choice under **Pass controls → Operating preset**.
+
+The app remembers **Show visible satellites** and **Receive CAT** on each device. Receive CAT enables automatic tuning when you start live tracking with an available radio.
+
+Select a satellite and open **Pass announcements** using the bell beside its name. Set **Before AOS** to speak a warning 1–120 minutes ahead, and choose **At AOS** and **At LOS** separately. The app remembers the rule for that satellite on this device. Configured alerts use predicted pass times while the app is running and can announce a pass without starting tracking. When the app tracks that satellite, it uses the live session's AOS and LOS events. Satellites without a saved rule keep the default live AOS and LOS announcements.
 - Use **Satellite group** to narrow the list. The heard filter uses **Last heard in the last N hours**. AMSAT reports are community observations. A pass prediction describes visibility, and recent reports help you choose a service to try.
 - Hover over a satellite on desktop or press and hold on Android to read its AMSAT comment when available. **Open on AMSAT** opens the linked page.
 
@@ -81,7 +91,9 @@ If several services share a satellite, select the right **Operating preset** in 
 
 ### Track a pass
 
-1. Read the selected satellite panel for AOS, LOS, duration, azimuth, elevation, range, and RX/TX Doppler estimates. AOS is acquisition of signal at your configured threshold. LOS is loss of signal at that threshold.
+1. Read the selected satellite panel for AOS, LOS, duration, azimuth, elevation, range, and RX/TX Doppler estimates. AOS is acquisition of signal at your configured threshold. LOS is loss of signal at that threshold. The LOS date and time turn from grey to yellow at AOS.
+
+   On desktop, each azimuth, elevation, and Doppler frequency card shows the corresponding antenna or radio reading directly under the satellite value. The title bar shows the observer location.
 2. Choose **Track live**. The app joins a pass in progress or waits for acquisition. Receive CAT can tune while the satellite is below the horizon. Rotator motion follows the configured elevation and cable limits.
 3. While a pass runs, you can browse lists and choose the next satellite. The main panel stays with the active pass. Use **Stop pass** to end tracking early.
 
@@ -104,6 +116,8 @@ In **Station settings → Tracking → Keplerian sources**, enable AMSAT, CelesT
 
 The selected satellite panel shows the source and epoch actually in use. **Keps** in the Satellites panel shows the download time and next refresh. Use the refresh button for a manual update. An automatic refresh can run while idle, and the current pass keeps its planned elements through LOS.
 
+Switching satellites and choosing **Track live** use the newest usable cached elements right away. Either action can request a background refresh for a source after two missed refresh intervals, or on its first download. An active pass keeps its planned orbit until LOS. The regular automatic schedule and the manual refresh button remain available.
+
 [AMSAT reception reports](https://status.amsat.org/) · [ARISS operating status](https://www.ariss.org/current-status-of-iss-stations.html) · [CelesTrak orbital-data formats](https://celestrak.org/NORAD/documentation/gp-data-formats.php)
 
 <!-- page -->
@@ -112,9 +126,13 @@ The selected satellite panel shows the source and epoch actually in use. **Keps*
 
 ### Read the dashboard
 
-The satellite panel's **RX frequency** and **TX estimate** are Doppler calculations for the selected preset. The separate **Radio** panel shows hardware readback. It can show the model, receive and transmit VFO roles, frequency, mode, and split status. Two VFO readouts require hardware support for reading both without changing VFOs.
+In the current satellite panel, compare the **Satellite** row's predicted azimuth, elevation, and Doppler-corrected frequencies with the **Station** row's antenna position and radio frequencies. The **Radio** details show the model, VFO assignments, and split status. Two VFO readouts require hardware support for reading both without changing VFOs.
 
-When the daemon cannot be reached, the frequency cards turn yellow and **rigctld unavailable** appears in red in the Radio panel. **Radio CAT not responding** means the daemon answered on the network and the app could not obtain radio readback. Use the model link or **Configure rigctld** to open settings.
+The desktop header shows the observer's latitude, longitude, and grid square beside the app name. The rotator and radio panels appear below the map by default. Drag a panel by its title bar and drop it on another panel's highlighted left or right edge to place them side by side. Drop on the top or bottom edge to create a row. Drag a panel's lower-right corner to resize it.
+
+Drag the **Satellites** title bar to either window edge to choose its side. The list uses the saved side when the window is wide enough to show it alongside the dashboard. Drag its divider to change the list's width. The layout saves automatically. **Reset layout** in the header restores the default positions and sizes.
+
+When CAT readback is unavailable, the frequency columns show a warning and the Radio details show the connection status. Use the model link or **Configure rigctld** to open settings.
 
 ### Choose a CAT operating mode
 
@@ -123,6 +141,8 @@ When the daemon cannot be reached, the frequency cards turn yellow and **rigctld
 - **Single VFO with Prepare TX (FT-817ND)**. Set the same receive VFO on the radio and turn off front-panel split. Choose **Prepare TX** in the app and wait for the confirmed uplink before using the microphone PTT. Use **Return to RX** to cancel preparation. The app resumes receive tuning after the transmit cycle.
 
 Confirm the radio's transmit frequency or VFO before your first contact on a new setup. Split support varies by radio and Hamlib backend. A split failure or a paused CAT indicator calls for checking the radio's front panel and the app's status before transmitting.
+
+If Split CAT loses the connection during a queued or active pass, Satellite Station keeps the pass and retries the connection. It resumes both VFOs once rigctld reports PTT type **None**, the radio matches the original backend, and CAT confirms receive. If rigctld has exited, start it with **Enable CAT PTT** off so the next retry can connect. Remote voice PTT stays disabled for that pass after a CAT outage.
 
 ### Modes, keying, and audio
 
@@ -144,7 +164,9 @@ Physically check that the cable bundle is relaxed at the configured reference, t
 
 1. Test position readback and enable **Rotator** in Pass controls.
 2. Choose **Track live**. The app checks the predicted track against the permitted travel and cable limits, including any crossing through north. It may position the antenna ahead of AOS.
-3. Compare **Antenna position** with **Target** during tracking. If the full route cannot fit, check the rotator notice. Radio tracking can continue when pointing is unavailable.
+3. Compare the **Station** and **Satellite** rows during tracking. If the full route cannot fit, check the rotator notice. Radio tracking can continue when pointing is unavailable.
+
+After a connection loss, a successful Hamlib test confirms that the controller can report its current position. If the app has lost its cable reference, wait for the pass to end and confirm the physically untwisted heading before enabling **Rotator** for the next pass.
 
 Use **Stop pass** to request a stop if the antenna is tracking. If a communication failure prevents stop confirmation, use the controller's local stop control and inspect the mount.
 
@@ -153,6 +175,12 @@ Use **Stop pass** to request a stop if the antenna is tracking. If a communicati
 Use **Return Home** while idle to return to 0° azimuth and 0° elevation. The button is disabled once the app confirms Home. Use **Stop homing** if you need to interrupt the move. For automatic return, enable **Return Home after a pass** in the Rotator settings. This runs after a completed pass the antenna followed.
 
 During an idle **Restart rotctld**, the app can retain a confirmed cable reference when both axes match before and after the restart. A changed position or missing feedback requires confirmation before automatic pointing. Console commands and local jog controls can change the antenna's position outside the app's cable tracking.
+
+**Verify orientation with a WitMotion WT9011DCL.** Mount the sensor rigidly on the antenna with its +Y arrow along the antenna's pointing direction and +Z up when the antenna is level. Turn on the sensor. In **Antenna rotator** on desktop or **Station** on Android, choose **Connect WitMotion** and select the sensor. The device running the app needs to be within Bluetooth LE range.
+
+The sensor's measured elevation appears beside the rotator readback. For azimuth, stop the antenna near level at a known true bearing, then choose **Align sensor azimuth**. Check the reading against a second known bearing before relying on it. Align again after reconnecting. The azimuth display is blank near vertical, where the antenna's heading is ambiguous. Perform any magnetic calibration with WitMotion's software and check for interference at the mounted location. Sensor readings are for comparison only. The rotator controller still supplies the position used for movement and cable-wrap tracking.
+
+If **Track live** is blocked by an unconfirmed cable position, **Track without rotator** starts the pass with the current CAT settings and leaves the antenna in place.
 
 If **Antenna position unavailable** appears in red, hover for the reported error and open **Configure rotctld**. On a Bluetooth setup, check that the controller and adapter are powered, paired, and assigned the saved outgoing port.
 
@@ -222,6 +250,7 @@ On Android, take control, choose a voice preset, and start live tracking with **
 - **Red hardware status.** Use the Hamlib settings link. Check the host and port, power, cable and serial device. Use **Test** for a read-only check. For startup failures use **Open log** when offered. Local daemon startup logs are in the station folder.
 - **A port is already in use.** An existing listener may be the correct daemon. Test its model and readback before restarting it. A different program on the port requires you to identify that program or choose a free port.
 - **Antenna shows no movement.** Confirm that the Rotator switch is on, the controller is responding, the cable reference is known, and the planned path fits the configured limits. Compare the actual and target positions rather than inferring movement from the sky plot.
+- **CAT stops updating during a pass.** Open `station.json.cat.jsonl` beside the station profile. It records CAT setup, occasional tuning samples, and failures with the recent commands and responses. The previous file is retained as `station.json.cat.jsonl.previous` when the log rotates.
 - **Android connects but is silent.** Verify **Listen**, media volume and output, and the selected Windows capture endpoint. Check the radio's speaker and squelch to verify that the rig is receiving audio. If the phone cannot connect, check the laptop's gateway task, private LAN IP, firewall and pairing code.
 - **The tracking engine exited.** Start from the extracted package launcher. Check that `station.json`, the compiled engine and the Node.js runtime are available. Keep a backup of your station settings before reinstalling.
 

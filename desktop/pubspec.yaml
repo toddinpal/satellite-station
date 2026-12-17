@@ -1,7 +1,7 @@
 name: satellite_station
 description: Satellite pass tracking and Hamlib station control.
 publish_to: none
-version: 0.3.18+28
+version: 0.3.19+29
 
 environment:
   sdk: ^3.12.0
@@ -19,6 +19,8 @@ dependencies:
   pub_semver: 2.2.1
   qr_flutter: ^4.1.0
   satellite_observer: 1.0.1
+  shared_preferences: ^2.5.4
+  universal_ble: 2.3.0
   url_launcher: ^6.3.2
 
 dev_dependencies:

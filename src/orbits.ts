@@ -5,6 +5,7 @@ import { parseNoradId, parseOmm, parseTle, readJson, type LiveProfile, type Targ
 import { radiansToDegrees, type SatRec } from "satellite.js";
 
 const REFRESH_MS = 2 * 60 * 60 * 1000;
+const SELECTION_REFRESH_MS = 2 * REFRESH_MS;
 export const ORBIT_RETRY_REFRESH_MS = 5 * 60 * 1000;
 const MAX_EPOCH_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const CELESTRAK_ENDPOINT = "https://celestrak.org/NORAD/elements/gp.php";
@@ -31,6 +32,20 @@ interface OrbitRecord {
 export interface LiveElements extends OrbitRecord {
   source: string;
   refreshAtMs: number;
+}
+
+interface OrbitPreview {
+  elements?: LiveElements;
+  update?: Promise<LiveElements | undefined>;
+  initialLookup?: () => Promise<LiveElements | undefined>;
+}
+
+function latestElements(candidates: Iterable<LiveElements | undefined>) {
+  let latest: LiveElements | undefined;
+  for (const candidate of candidates) {
+    if (candidate && (!latest || candidate.epochMs > latest.epochMs)) latest = candidate;
+  }
+  return latest;
 }
 
 interface OrbitalData {
@@ -253,17 +268,29 @@ export class OrbitSource {
 
   async refreshCatalog(signal: AbortSignal, automatic = false) {
     if (this.localFile) throw new Error("The orbital catalog is a local file.");
-    const key = new URL(this.catalogKey, this.cacheDirectory).href;
-    if (automatic) {
-      const pending = pendingCatalogs.get(key);
-      if (pending) {
-        await pending;
-        signal.throwIfAborted();
-        return;
-      }
-    }
-    await this.load(this.catalogKey, signal, automatic ? "automatic" : "manual");
-    catalogFailures.delete(key);
+    signal.throwIfAborted();
+    await this.sharedRefresh(this.catalogKey, automatic ? "automatic" : "manual");
+    signal.throwIfAborted();
+  }
+
+  private sharedRefresh(key: string | number, mode: "automatic" | "manual" | "selection"): Promise<OrbitalData> {
+    const cacheKey = new URL(String(key), this.cacheDirectory).href;
+    const pending = pendingCatalogs.get(cacheKey);
+    if (pending) return pending;
+    const failure = catalogFailures.get(cacheKey);
+    if (mode === "selection" && failure && Date.now() < failure.retryAtMs) return Promise.reject(failure.error);
+    const refresh = this.load(key, AbortSignal.timeout(15_000), mode === "manual" ? "manual" : "automatic")
+      .then((data) => {
+        catalogFailures.delete(cacheKey);
+        return data;
+      })
+      .catch((error: unknown) => {
+        catalogFailures.set(cacheKey, { error, retryAtMs: Date.now() + ORBIT_RETRY_REFRESH_MS });
+        throw error;
+      })
+      .finally(() => pendingCatalogs.delete(cacheKey));
+    pendingCatalogs.set(cacheKey, refresh);
+    return refresh;
   }
 
   async cachedCatalog(signal: AbortSignal): Promise<unknown[]> {
@@ -315,6 +342,44 @@ export class OrbitSource {
       throw new Error(`No orbital record for NORAD ${noradId} was returned.${hint}`);
     }
     return { ...decode(match, Date.now()), source: this.catalogProvider, refreshAtMs: data.refreshAtMs };
+  }
+
+  async previewSatellite(noradId: number, signal: AbortSignal): Promise<OrbitPreview> {
+    if (this.localFile) return { elements: await this.satellite(noradId, signal) };
+    const individual = this.provider === "celestrak" && this.catalogGroup !== "noaa";
+    const [catalog, target] = await Promise.all([
+      this.readCache(this.catalogKey, true),
+      individual ? this.readCache(noradId, true) : undefined,
+    ]);
+    signal.throwIfAborted();
+    const decodeCached = (data?: OrbitalData): LiveElements | undefined => {
+      if (!data) return undefined;
+      const record = catalogEntry(data.records, noradId);
+      if (!record) return undefined;
+      try {
+        return { ...decode(record, Date.now()), source: this.catalogProvider, refreshAtMs: data.refreshAtMs };
+      } catch {
+        return undefined;
+      }
+    };
+    const elements = latestElements([decodeCached(catalog), decodeCached(target)]);
+    const inCatalog = catalogEntry(catalog?.records ?? [], noradId) !== undefined;
+    // CelesTrak's amateur catalog omits some NORAD IDs. Only look one up
+    // individually if every source lacks a usable record for the selection.
+    const initialLookup = individual && !target && !inCatalog
+      ? () => {
+          signal.throwIfAborted();
+          return this.sharedRefresh(noradId, "selection").then(decodeCached, () => undefined);
+        }
+      : undefined;
+    const lastDownload = Math.max(catalog?.downloadedAtMs ?? -Infinity, target?.downloadedAtMs ?? -Infinity);
+    if (Date.now() - lastDownload < SELECTION_REFRESH_MS) return { elements, initialLookup };
+
+    const key = individual && (catalog || target) && !inCatalog
+      ? noradId : this.catalogKey;
+    const inFlightCatalog = pendingCatalogs.get(new URL(this.catalogKey, this.cacheDirectory).href);
+    const update = (inFlightCatalog ?? this.sharedRefresh(key, "selection")).then(decodeCached, () => undefined);
+    return { elements, update, initialLookup: key === noradId ? undefined : initialLookup };
   }
 
   private async readLocal(path: string): Promise<OrbitalData> {
@@ -491,5 +556,23 @@ export class MergedOrbitSource {
       refreshAtMs: Math.min(...results.map((result) => result.status === "fulfilled"
         ? result.value.refreshAtMs : Date.now() + ORBIT_RETRY_REFRESH_MS)),
     };
+  }
+
+  async previewSatellite(noradId: number, signal: AbortSignal): Promise<OrbitPreview> {
+    const previous = this.catalogTiming().catch(() => undefined);
+    const results = await Promise.allSettled(this.sources.map((source) => source.previewSatellite(noradId, signal)));
+    signal.throwIfAborted();
+    const previews = results.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
+    const elements = latestElements(previews.map((preview) => preview.elements));
+    const initialLookup = previews.find((preview) => preview.initialLookup)?.initialLookup;
+    const updates = previews.flatMap((preview) => preview.update ? [preview.update] : []);
+    if (updates.length === 0) return { elements, initialLookup };
+    const update = Promise.all(updates).then(async (results) => {
+      if (signal.aborted) return undefined;
+      const current = await this.catalogTiming();
+      if (current?.downloadedAtMs !== (await previous)?.downloadedAtMs) this.onDownload(current);
+      return latestElements(results);
+    }).catch(() => undefined);
+    return { elements, update, initialLookup };
   }
 }

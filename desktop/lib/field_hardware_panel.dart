@@ -9,10 +9,12 @@ class FieldHardwarePanel extends StatefulWidget {
     super.key,
     required this.hardware,
     required this.passActive,
+    required this.orientation,
   });
 
   final FieldHardware hardware;
   final bool passActive;
+  final Widget orientation;
 
   @override
   State<FieldHardwarePanel> createState() => _FieldHardwarePanelState();
@@ -151,6 +153,7 @@ class _FieldHardwarePanelState extends State<FieldHardwarePanel> {
                 Text('RC2500 · Bluetooth', style: theme.textTheme.titleMedium),
                 if (position != null)
                   Text('${position.azimuth}° az · ${position.elevation}° el'),
+                widget.orientation,
                 if (rotation != null)
                   Text(
                     'Cable rotation · ${rotation.abs()}° ${rotation < 0 ? 'CCW' : 'CW'} from 0°',

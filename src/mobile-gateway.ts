@@ -33,8 +33,9 @@ const commandKeys: Record<string, readonly string[]> = {
   previewPath: ["group", "source", "minimumElevation", "useRotator", "requestId", "noradId", "startsAt"],
   operatorReport: ["kind", "requestId", "group", "source", "minimumElevation", "noradId", "presetId",
     "from", "hours", "stepMinutes", "secondGrid", "allSaved", "priorityIds"],
+  announcementSchedule: ["requestId", "source", "minimumElevation", "satelliteIds"],
   live: ["group", "source", "minimumElevation", "noradId", "startsAt", "downlinkHz", "presetId",
-    "vfo", "splitCat", "txUpdateIntervalSeconds", "body"],
+    "vfo", "splitCat", "txUpdateIntervalSeconds", "body", "pttDisabled"],
   stop: [],
   priorityHandoff: [],
   adjustLinearUplink: ["deltaHz"],
@@ -79,7 +80,7 @@ export function stationCommand(message: Message, radioAddress = "127.0.0.1:4532"
 
 const stationOperations = new Set(["live", "replay", "rotatorHome", "restoreCablePosition", "calibrateCableWrap",
   "saveStationSettings", "saveObserver", "saveDisplayPreferences", "saveRotatorPreference", "testHamlib", "startHamlib", "restartHamlib", "singleCatTx"]);
-const browsingCommands = new Set(["preview", "previewPath", "stopPreview", "visible", "upcoming", "orbitStatus"]);
+const browsingCommands = new Set(["preview", "previewPath", "stopPreview", "visible", "upcoming", "orbitStatus", "announcementSchedule"]);
 
 function json(res: ServerResponse, status: number, message?: Message) {
   if (res.destroyed || res.writableEnded) return;
@@ -696,7 +697,7 @@ export function startGateway(
           }
           if (command.rig) {
             const local = localDevice(radioAddress, "Radio");
-            if (config.transmitAudio && handoff) {
+            if (config.transmitAudio && handoff && command.pttDisabled !== true) {
               try {
                 await checkVoiceRadio(local);
                 command.remoteVoice = true;

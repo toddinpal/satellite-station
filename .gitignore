@@ -17,6 +17,7 @@ dist/
 .env
 .env.*
 *.log
+*.cat.jsonl*
 *.pem
 *.key
 *.pfx

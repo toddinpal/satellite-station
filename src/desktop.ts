@@ -1,7 +1,7 @@
 import { createInterface } from "node:readline";
 import { once } from "node:events";
 import { createServer } from "node:net";
-import { basename } from "node:path";
+import { basename, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
 import { setTimeout as delay } from "node:timers/promises";
 import { isDeepStrictEqual } from "node:util";
@@ -9,7 +9,8 @@ import { monitorAmsatStatus } from "./amsat-status.js";
 import { monitorAmsatComments } from "./amsat-comments.js";
 import { clearCablePosition, matchesCablePosition, readCablePosition, restartCheckingCablePosition, writeCablePosition, type SavedCablePosition } from "./cable-state.js";
 import { CableWrapGuard } from "./cable-wrap.js";
-import { FT817_TX_UPDATE_SECONDS, HamlibReceiver, HamlibRotator, HamlibTransportError, ft817OtherVfo, receiveVfos, splitOtherVfo, type HamlibEndpoint, type Pointing } from "./hamlib.js";
+import { CatDiagnostics } from "./cat-diagnostics.js";
+import { FT817_TX_UPDATE_SECONDS, HamlibPttConfigurationError, HamlibReceiver, HamlibRotator, HamlibTransportError, ft817OtherVfo, receiveVfos, splitOtherVfo, type HamlibEndpoint, type Pointing } from "./hamlib.js";
 import { trackLivePass } from "./live.js";
 import { assertFreshEpoch, catalogTargets, isNoaaSatellite, MergedOrbitSource, ORBIT_RETRY_REFRESH_MS, OrbitSource,
   type CatalogTiming, type LiveElements, type OrbitProvider } from "./orbits.js";
@@ -109,6 +110,7 @@ async function main() {
     browse.path?.abort();
   };
   let operatorReportRunning = false;
+  const announcementReports = new Set<BrowseRequests>();
   let kepsRefresh: AbortController | undefined;
   let rotatorMonitor: AbortController | undefined;
   let rotatorMonitorOptions: Message | undefined;
@@ -520,17 +522,34 @@ async function main() {
     return preset;
   }
 
+  async function selectElements(source: ReturnType<typeof orbitSource>, noradId: number, signal: AbortSignal) {
+    const { elements: cached, update, initialLookup } = await source.previewSatellite(noradId, signal);
+    const elements = cached ?? await update ?? await initialLookup?.();
+    signal.throwIfAborted();
+    if (!elements) throw new Error(`No current cached Keps for NORAD ${noradId}. Refresh Keps to check the enabled sources.`);
+    return { elements, update: cached ? update : undefined };
+  }
+
   async function previewPosition(options: Message, signal: AbortSignal, send: typeof emit) {
     const noradId = parseNoradId(options.noradId);
     const target = savedTarget(noradId, options.presetId);
     const source = orbitSource(options.source, selectGroup(options.group), send);
     const minimumElevation = trackingElevation(options.minimumElevation, options.useRotator === true);
     const notBefore = options.startsAt === undefined ? undefined : parseUtc(String(options.startsAt));
+    let times: ReturnType<typeof passTimes> | null = null;
+    let predictAt = 0;
+    let lastElements: string | undefined;
     for (;;) {
-      const elements = await source.satellite(noradId, signal);
+      const { elements, update } = await selectElements(source, noradId, signal);
+      let updated = false;
+      if (update) void update.then((result) => { updated = result !== undefined; });
       const profile = { observer: station.observer, name: elements.name, ...target, orbit: elements.orbit };
-      let times: ReturnType<typeof passTimes> | null = null;
-      let predictAt = 0;
+      const identity = `${elements.source}:${elements.epochMs}`;
+      if (identity !== lastElements) {
+        lastElements = identity;
+        predictAt = 0;
+      }
+      const recheckAt = Date.now() + 30_000;
       do {
         signal.throwIfAborted();
         const now = Date.now();
@@ -551,7 +570,7 @@ async function main() {
           pass: times, elements: elementReadout(elements),
           rxDopplerHz: sample.rxHz === undefined || target?.downlinkHz === undefined ? undefined : sample.rxHz - target.downlinkHz });
         await delay(1000, undefined, { signal });
-      } while (Date.now() < elements.refreshAtMs);
+      } while (!updated && Date.now() < recheckAt);
     }
   }
 
@@ -570,6 +589,7 @@ async function main() {
       ? numberInRange(options.txUpdateIntervalSeconds ?? FT817_TX_UPDATE_SECONDS, "Split CAT TX interval", 5, 120)
       : undefined;
     const radioLabel = splitCat ? "Split CAT" : singleCat ? "Single-VFO CAT" : "Receive CAT";
+    const pttDisabled = options.pttDisabled === true;
     if (rigAddress && !vfo) throw new Error("Select a receive VFO.");
     if ((splitCat || singleCat) && (!rigAddress || !vfo || !(splitCat ? splitOtherVfo(vfo) : ft817OtherVfo(vfo)))) {
       throw new Error(`${radioLabel} requires a radio connection and ${splitCat ? "a paired receive VFO" : "VFOA or VFOB"}.`);
@@ -599,16 +619,28 @@ async function main() {
     let radioStarted = false;
     let radioModesReady = false;
     let nextRadioRetry = Infinity;
+    let splitRecovery = false;
+    const logPath = process.env.SATELLITE_STATION_CAT_LOG ??
+      (basename(stationFile).toLowerCase() === "station.json" ? `${stationFile}.cat.jsonl` : undefined);
+    const diagnostics = rigAddress && logPath ? new CatDiagnostics(resolve(logPath),
+      (message) => emit({ type: "notice", message })) : undefined;
+    diagnostics?.record("start", { satellite: saved?.name ?? target.name, noradId, operation: radioLabel,
+      vfo, transmitVfo: splitCat && vfo ? splitOtherVfo(vfo) : undefined, port: rigAddress?.port,
+      downlinkHz: target.downlinkHz, uplinkHz: target.uplinkHz,
+      downlinkMode: target.downlinkMode, uplinkMode: target.uplinkMode, requirePttDisabled: pttDisabled });
+    let catConfirmed = false;
+    let nextDiagnosticSample = 0;
     const receiveReconnect = desktopPass && !splitCat && !singleCat;
     let singleState: Awaited<ReturnType<HamlibReceiver["tuneFt817Single"]>> | undefined;
     let mount: HamlibRotator | undefined;
     let route: ReturnType<typeof planPointing> | undefined;
     let lastPoint: Pointing | undefined;
     let splitRetryNotice: number | undefined;
+    let splitRetryMessage: string | undefined;
     let radioWork: Promise<boolean | void> | undefined;
     let checkingHandoff = false;
     const voiceMode = target.uplinkMode?.toUpperCase() ?? "";
-    const voiceEnabled = gatewayEngine && options.gatewayOrigin === "phone" && options.remoteVoice === true &&
+    const voiceEnabled = !pttDisabled && gatewayEngine && options.gatewayOrigin === "phone" && options.remoteVoice === true &&
       splitCat && rigAddress && /^(FM|FMN|FM-N|USB|LSB)$/.test(voiceMode);
     let voiceWindowOpen = false;
     let voiceHold: {
@@ -625,6 +657,7 @@ async function main() {
 
     async function connectRadio() {
       if (!rigAddress || !vfo || target.downlinkHz === undefined) return;
+      signal.throwIfAborted();
       if (pausedSplit) {
         const resumed = pausedSplit;
         await resumed.reconnectSplit(rigAddress);
@@ -633,8 +666,10 @@ async function main() {
       }
       const connected = await HamlibReceiver.connect(
         rigAddress.host, rigAddress.port, vfo, splitCat || singleCat ? undefined : signal,
+        diagnostics?.command,
       );
       try {
+        if (pttDisabled || splitRecovery) await connected.requirePttDisabled();
         await connected.requireHardware();
         if (splitCat) await connected.enableSplitControl(txInterval);
         if (singleCat) await connected.enableFt817SingleControl();
@@ -649,13 +684,30 @@ async function main() {
     }
 
     function retryRadio(error: unknown) {
-      if (!(receiveReconnect || (desktopPass && (radio?.canResumeSplit || pausedSplit))) ||
-          signal.aborted || !(error instanceof HamlibTransportError)) {
+      const pttBlocked = error instanceof HamlibPttConfigurationError;
+      const retryable = error instanceof HamlibTransportError || (splitCat && pttBlocked);
+      if (!(receiveReconnect || splitCat) || signal.aborted || !retryable) {
         nextRadioRetry = Infinity;
         return false;
       }
+      if (splitCat) splitRecovery = true;
       nextRadioRetry = performance.now() + 5_000;
       return true;
+    }
+
+    function noteSplitRetry(reason: unknown) {
+      const message = `Split CAT reconnecting: ${errorText(reason)} Retrying during the pass.`;
+      if (message === splitRetryMessage) return;
+      if (splitRetryNotice !== undefined) deviceNotices.splice(splitRetryNotice, 1);
+      splitRetryMessage = message;
+      splitRetryNotice = deviceNotices.length;
+      noteDevice(message);
+    }
+
+    function clearSplitRetryNotice() {
+      if (splitRetryNotice !== undefined) deviceNotices.splice(splitRetryNotice, 1);
+      splitRetryNotice = undefined;
+      splitRetryMessage = undefined;
     }
 
     async function stopRadio() {
@@ -666,10 +718,11 @@ async function main() {
       radioModesReady = false;
       requestSingleTx = undefined;
       try {
-        if (restoreConnection && rigAddress) await current?.reconnectSplit(rigAddress);
+        if (restoreConnection && rigAddress && current?.needsSplitRestore) await current.reconnectSplit(rigAddress);
         if (splitCat) await current?.restoreSplit();
         if (singleCat) await current?.restoreFt817Single();
       } catch (error) {
+        diagnostics?.failure("cleanup-failed", error);
         noteDevice(`Check the radio's split and VFO settings. ${errorText(error)}`);
         if (gatewayEngine) emit({ type: "hardwareCleanupFailed", message: `Could not confirm radio cleanup. ${errorText(error)}` });
       } finally {
@@ -707,7 +760,7 @@ async function main() {
         if (voiceHold?.id === lease && !voiceHold.abort.signal.aborted) renewVoice(voiceHold, 1700);
         return;
       }
-      if (checkingHandoff || !voiceWindowOpen || signal.aborted || voiceHold || !radio?.canRemoteVoicePtt) {
+      if (checkingHandoff || !voiceWindowOpen || splitRecovery || signal.aborted || voiceHold || !radio?.canRemoteVoicePtt) {
         throw new Error("Voice PTT is available during a tracked voice pass with verified Split CAT.");
       }
       const receiver = radio;
@@ -739,7 +792,10 @@ async function main() {
       } catch (error) {
         if (signal.aborted) return;
         const retry = retryRadio(error);
-        noteDevice(`${radioLabel} unavailable: ${errorText(error)}${retry ? " Retrying during the pass." : ""}`);
+        const message = `${radioLabel} unavailable: ${errorText(error)}${retry ? " Retrying during the pass." : ""}`;
+        diagnostics?.failure("setup-failed", error, { retry, message });
+        if (splitCat && retry) noteSplitRetry(error);
+        else noteDevice(message);
       }
     }
 
@@ -748,9 +804,10 @@ async function main() {
         try {
           radio = await connectRadio();
         } catch (error) {
-          if (!retryRadio(error)) {
-            pausedSplit = undefined;
-            throw error;
+          if (!retryRadio(error)) throw error;
+          if (splitCat) {
+            diagnostics?.failure("reconnect-failed", error, { retry: true });
+            noteSplitRetry(error);
           }
           return;
         }
@@ -786,10 +843,14 @@ async function main() {
         const tuned = await radio.tuneSplit(track.rxHz, track.txHz, target.downlinkMode, target.uplinkMode, signal,
           dialMoved || calibrationChanged);
         if (tuned) calibrationChanged = false;
+        if (tuned && !catConfirmed) {
+          catConfirmed = true;
+          diagnostics?.record("split-confirmed", { rxHz: track.rxHz, txHz: track.txHz });
+        }
         if (tuned && nextRadioRetry !== Infinity) {
           nextRadioRetry = Infinity;
-          if (splitRetryNotice !== undefined) deviceNotices.splice(splitRetryNotice, 1);
-          splitRetryNotice = undefined;
+          clearSplitRetryNotice();
+          diagnostics?.record("reconnected", { rxHz: track.rxHz, txHz: track.txHz, pttDisabled: true });
           noteDevice("Split CAT reconnected.");
         }
         return tuned;
@@ -809,16 +870,23 @@ async function main() {
       } catch (error) {
         const wasWaiting = nextRadioRetry !== Infinity;
         const retry = retryRadio(error);
-        if (!signal.aborted && (!retry || !wasWaiting)) {
-          if (splitCat && retry && !wasWaiting) splitRetryNotice = deviceNotices.length;
-          noteDevice(`${radioLabel} stopped: ${errorText(error)}${retry ? " Retrying during the pass." : ""}`);
-        }
-        if (retry && splitCat && (radio?.canResumeSplit || pausedSplit)) {
-          if (radio) {
-            radio.close();
-            pausedSplit = radio;
-            radio = undefined;
+        const message = `${radioLabel} stopped: ${errorText(error)}${retry ? " Retrying during the pass." : ""}`;
+        if (!signal.aborted) diagnostics?.failure("tuning-failed", error, {
+          retry, message, rxHz: track.rxHz, txHz: track.txHz, splitConfirmed: catConfirmed,
+        });
+        if (!signal.aborted) {
+          if (splitCat && retry) {
+            noteSplitRetry(error);
+          } else if (!retry || !wasWaiting) {
+            if (splitCat) clearSplitRetryNotice();
+            noteDevice(message);
           }
+        }
+        if (retry && splitCat) {
+          radio?.close();
+          pausedSplit = radio ?? pausedSplit;
+          radio = undefined;
+          radioModesReady = false;
         } else {
           await stopRadio();
         }
@@ -827,8 +895,14 @@ async function main() {
 
     function emitSample(time: number, track: ReturnType<typeof trackAt>,
       orbit: TrackingProfile["orbit"], catResult: boolean | void, beforeAos = false) {
-      const programmed = splitCat ? radio?.splitFrequencies : undefined;
+      const catRecovering = splitCat && nextRadioRetry !== Infinity;
+      const programmed = splitCat && !catRecovering ? radio?.splitFrequencies : undefined;
       const singleTx = singleState === "prepared" || singleState === "transmitting";
+      if (diagnostics && radio && performance.now() >= nextDiagnosticSample) {
+        nextDiagnosticSample = performance.now() + 15_000;
+        diagnostics.record("tuning-sample", { beforeAos, expectedRxHz: track.rxHz, expectedTxHz: track.txHz,
+          programmedRxHz: programmed?.rxHz, programmedTxHz: programmed?.txHz, paused: catResult === false });
+      }
       emit({ type: "sample", at: iso(time), ...track, groundTrack: groundTrack(orbit, time),
         ...mapAstronomy(time), mount: lastPoint, beforeAos: beforeAos || undefined,
         cat: splitCat ? programmed?.rxHz : singleCat
@@ -839,9 +913,10 @@ async function main() {
         catTxVfo: splitCat && programmed && vfo ? splitOtherVfo(vfo) : singleTx ? vfo : undefined,
         singleCatState: !beforeAos && singleCat && radio ? singleState : undefined,
         catPaused: splitCat && !!radio && catResult === false,
+        catRecovering: catRecovering || undefined,
         linearDialOffsetHz: linear === undefined ? undefined : Math.round(dialOffsetHz),
         uplinkCalibrationHz: linear?.uplinkCalibrationHz,
-        remoteVoiceReady: voiceWindowOpen && radio?.canRemoteVoicePtt === true });
+        remoteVoiceReady: voiceWindowOpen && !splitRecovery && radio?.canRemoteVoicePtt === true });
     }
 
     async function stopMount() {
@@ -1019,8 +1094,16 @@ async function main() {
         notBeforeMs,
         stepMs: 1000,
         signal,
-        loadElements: () => source.satellite(noradId!, signal),
+        async loadElements() {
+          const { elements, update } = await selectElements(source, noradId!, signal);
+          // A usable orbit can outlast its download schedule. Give a queued
+          // pass time to use it before checking the cache again.
+          const recheckAt = Date.now() + ORBIT_RETRY_REFRESH_MS;
+          return { ...elements, refreshAtMs: update ? recheckAt : Math.max(elements.refreshAtMs, recheckAt) };
+        },
         planned(pass, elements) {
+          diagnostics?.record("pass-planned", { startsAt: iso(pass.startMs), endsAt: iso(pass.endMs),
+            startsInProgress: pass.startsInProgress });
           emit({
             type: "phase",
             phase: pass.startsInProgress ? "acquiring" : "waiting",
@@ -1062,7 +1145,7 @@ async function main() {
             const connected = radio;
             requestSingleTx = (armed) => connected.requestFt817SingleTx(armed);
           }
-          if (linear && splitCat && radio) {
+          if (linear && splitCat) {
             adjustCalibration = (delta) => {
               linear.uplinkCalibrationHz = numberInRange(linear.uplinkCalibrationHz + delta,
                 "Uplink calibration (Hz)", -250_000, 250_000);
@@ -1095,6 +1178,9 @@ async function main() {
       });
       if (knownLos && !signal.aborted) emit({ type: "passBoundary", boundary: "los" });
       returnHome = desktopPass && homeAfterPass && knownLos && !!mount;
+    } catch (error) {
+      if (!signal.aborted) diagnostics?.failure("pass-error", error);
+      throw error;
     } finally {
       voiceWindowOpen = false;
       adjustCalibration = undefined;
@@ -1103,6 +1189,8 @@ async function main() {
       requestRemotePtt = undefined;
       const [, stopped] = await Promise.all([stopRadio(), stopMount()]);
       returnHome &&= stopped;
+      diagnostics?.record("finished", { stopped: signal.aborted, splitConfirmed: catConfirmed });
+      await diagnostics?.flush();
     }
     if (returnHome && mountAddress && !signal.aborted && !closing) {
       if (cable && cable.snapshot().cableOffsetDeg === undefined) {
@@ -1320,15 +1408,18 @@ async function main() {
         }
         return;
       }
-      if (operation === "operatorReport") {
+      if (operation === "operatorReport" || operation === "announcementSchedule") {
         requestId = options.requestId;
-        if (operatorReportRunning) throw new Error("Wait for the current report to finish.");
-        const kind = options.kind;
+        const announcements = operation === "announcementSchedule";
+        if (announcements ? announcementReports.has(browse) : operatorReportRunning) {
+          throw new Error("Wait for the current report to finish.");
+        }
+        const kind = announcements ? "passes" : options.kind;
         if (kind !== "passes" && kind !== "positions" && kind !== "Sun" && kind !== "Moon") {
           throw new Error("Unknown report type.");
         }
-        const from = options.from === undefined ? Date.now() : parseUtc(String(options.from));
-        const hours = numberInRange(options.hours ?? 24, "Report hours", 1, 168);
+        const from = announcements || options.from === undefined ? Date.now() : parseUtc(String(options.from));
+        const hours = announcements ? 3 : numberInRange(options.hours ?? 24, "Report hours", 1, 168);
         const until = from + hours * 3_600_000;
         const step = Math.round(numberInRange(options.stepMinutes ?? 5, "Report interval", 1, 60) * 60_000);
         const grid = typeof options.secondGrid === "string" && options.secondGrid.trim() ? options.secondGrid.trim() : undefined;
@@ -1337,13 +1428,15 @@ async function main() {
         const source = orbitSource(options.source, selectGroup(options.group));
         const minimum = trackingElevation(options.minimumElevation, false);
         const observer = station.observer;
-        operatorReportRunning = true;
+        if (announcements) announcementReports.add(browse);
+        else operatorReportRunning = true;
         try {
           const profiles = [];
           const unavailable = [];
           const reportSignal = AbortSignal.timeout(45_000);
           if (kind === "passes" || kind === "positions") {
-            const ids = options.priorityIds !== undefined ? priorityIds(options.priorityIds) :
+            const ids = announcements ? priorityIds(options.satelliteIds) :
+              options.priorityIds !== undefined ? priorityIds(options.priorityIds) :
               kind === "passes" && options.allSaved === true
               ? [...station.satellites.keys()] : [parseNoradId(options.noradId)];
             if (ids.length > 100) throw new Error("Select a single satellite to report on a catalog of more than 100.");
@@ -1365,12 +1458,13 @@ async function main() {
           });
           try {
             const [rows] = await once(worker, "message");
-            emit({ type: "operatorReport", requestId, kind, grid, rows, unavailable });
+            sendBrowse({ type: operation, requestId, kind, grid, rows, unavailable });
           } finally {
             await worker.terminate();
           }
         } finally {
-          operatorReportRunning = false;
+          if (announcements) announcementReports.delete(browse);
+          else operatorReportRunning = false;
         }
         return;
       }

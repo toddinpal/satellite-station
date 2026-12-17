@@ -123,6 +123,7 @@ class LocalOrbitCache {
   final Future<String> Function(Uri) download;
   final _entries = <Uri, ({DateTime at, List<LocalElements> elements})>{};
   final _inFlight = <Uri, Future<bool>>{};
+  final _selectionAttempts = <Uri, DateTime>{};
 
   File _file(LocalOrbitFeed feed) => File.fromUri(
     directory.uri.resolve(
@@ -191,6 +192,23 @@ class LocalOrbitCache {
         _inFlight.remove(feed.url);
       }
     });
+  }
+
+  Future<bool>? refreshForSelection(LocalOrbitFeed feed) {
+    final time = now();
+    final current = _entries[feed.url]?.at;
+    if (current != null &&
+        time.difference(current) < localOrbitRefreshInterval * 2) {
+      return null;
+    }
+    if (_inFlight[feed.url] case final pending?) return pending;
+    final lastAttempt = _selectionAttempts[feed.url];
+    if (lastAttempt != null &&
+        time.difference(lastAttempt) < const Duration(minutes: 5)) {
+      return null;
+    }
+    _selectionAttempts[feed.url] = time;
+    return refresh(feed, force: false);
   }
 
   static Future<String> _download(Uri url) async {

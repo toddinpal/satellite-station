@@ -43,6 +43,7 @@ class WorldPlot extends StatefulWidget {
     required this.view,
     required this.onDisplayChanged,
     this.touch = false,
+    this.fillHeight = false,
   });
 
   final String? name;
@@ -60,6 +61,7 @@ class WorldPlot extends StatefulWidget {
   final MapView view;
   final void Function(MapView, Set<MapLayer>, Basemap?) onDisplayChanged;
   final bool touch;
+  final bool fillHeight;
 
   @override
   State<WorldPlot> createState() => _WorldPlotState();
@@ -140,46 +142,53 @@ class _WorldPlotState extends State<WorldPlot> {
                 touch: widget.touch,
               ),
             ),
-            TextButton.icon(
-              style: TextButton.styleFrom(
-                visualDensity: widget.touch
-                    ? VisualDensity.standard
-                    : VisualDensity.compact,
-                padding: const EdgeInsets.symmetric(horizontal: 7),
-                minimumSize: Size(0, widget.touch ? 48 : 32),
-                tapTargetSize: widget.touch
-                    ? MaterialTapTargetSize.padded
-                    : MaterialTapTargetSize.shrinkWrap,
-              ),
-              onPressed: () async {
-                final options = await showMapDisplayOptions(
-                  context,
-                  widget.view,
-                  widget.layers,
-                  widget.basemap,
-                );
-                if (mounted && options != null) {
-                  if (options.basemap == Basemap.terrain &&
-                      !widget.view.projection.isRound &&
-                      observer != null) {
-                    final camera = _map.camera;
-                    _map.move(_latLng(observer), (camera.minZoom ?? 0) + 1.23);
-                  }
-                  widget.onDisplayChanged(
-                    options.view,
-                    options.layers,
-                    options.basemap,
+            Tooltip(
+              message:
+                  'Choose the basemap and overlays such as footprint, Maidenhead grid, and day/night shading.',
+              child: TextButton.icon(
+                style: TextButton.styleFrom(
+                  visualDensity: widget.touch
+                      ? VisualDensity.standard
+                      : VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 7),
+                  minimumSize: Size(0, widget.touch ? 48 : 32),
+                  tapTargetSize: widget.touch
+                      ? MaterialTapTargetSize.padded
+                      : MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: () async {
+                  final options = await showMapDisplayOptions(
+                    context,
+                    widget.view,
+                    widget.layers,
+                    widget.basemap,
                   );
-                }
-              },
-              icon: const Icon(Icons.tune, size: 16),
-              label: const Text('Map options'),
+                  if (mounted && options != null) {
+                    if (options.basemap == Basemap.terrain &&
+                        !widget.view.projection.isRound &&
+                        observer != null) {
+                      final camera = _map.camera;
+                      _map.move(
+                        _latLng(observer),
+                        (camera.minZoom ?? 0) + 1.23,
+                      );
+                    }
+                    widget.onDisplayChanged(
+                      options.view,
+                      options.layers,
+                      options.basemap,
+                    );
+                  }
+                },
+                icon: const Icon(Icons.tune, size: 16),
+                label: const Text('Map options'),
+              ),
             ),
           ],
         ),
         const SizedBox(height: 4),
-        AspectRatio(
-          aspectRatio: round ? 1.75 : 2,
+        _viewport(
+          round: round,
           child: ClipRRect(
             borderRadius: BorderRadius.circular(7),
             child: CityLightsTexture(
@@ -475,6 +484,11 @@ class _WorldPlotState extends State<WorldPlot> {
       ],
     );
   }
+
+  Widget _viewport({required bool round, required Widget child}) => Expanded(
+    flex: widget.fillHeight ? 1 : 0,
+    child: AspectRatio(aspectRatio: round ? 1.75 : 2, child: child),
+  );
 
   Marker _marker(
     WorldPoint point,

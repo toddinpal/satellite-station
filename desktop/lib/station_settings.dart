@@ -168,21 +168,26 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
     });
   }
 
-  Widget _startButton(String daemon, {bool restart = false}) => OutlinedButton(
-    onPressed: _starting.contains(daemon)
-        ? null
-        : () {
-            setState(() {
-              _starting.add(daemon);
-              _starts[daemon] =
-                  '${restart ? 'Restarting' : 'Starting'} $daemon…';
-            });
-            widget.connection.send({
-              'command': restart ? 'restartHamlib' : 'startHamlib',
-              'daemon': daemon,
-            });
-          },
-    child: Text('${restart ? 'Restart' : 'Start'} $daemon'),
+  Widget _startButton(String daemon, {bool restart = false}) => Tooltip(
+    message: restart
+        ? 'Restart the verified $daemon process with its existing arguments.'
+        : 'Launch $daemon using the saved station configuration.',
+    child: OutlinedButton(
+      onPressed: _starting.contains(daemon)
+          ? null
+          : () {
+              setState(() {
+                _starting.add(daemon);
+                _starts[daemon] =
+                    '${restart ? 'Restarting' : 'Starting'} $daemon…';
+              });
+              widget.connection.send({
+                'command': restart ? 'restartHamlib' : 'startHamlib',
+                'daemon': daemon,
+              });
+            },
+      child: Text('${restart ? 'Restart' : 'Start'} $daemon'),
+    ),
   );
 
   StationMessage _copy(StationMessage map, String key) =>
@@ -509,27 +514,30 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
           Text(name, style: Theme.of(context).textTheme.titleMedium),
           _startButton(name),
           if (widget.canRestartHamlib) _startButton(name, restart: true),
-          OutlinedButton(
-            onPressed: _testing.contains(name)
-                ? null
-                : () {
-                    final address =
-                        _preferences[addressKey] as String? ?? defaultAddress;
-                    final problem = _addressError(address, false);
-                    setState(() {
-                      if (problem == null) _testing.add(name);
-                      _tests[name] = problem ?? 'Checking $address…';
-                    });
-                    if (problem == null) {
-                      widget.connection.send({
-                        'command': 'testHamlib',
-                        'daemon': name,
-                        'address': address,
-                        'model': values['model'] ?? model,
+          Tooltip(
+            message: 'Check whether the configured $name endpoint responds.',
+            child: OutlinedButton(
+              onPressed: _testing.contains(name)
+                  ? null
+                  : () {
+                      final address =
+                          _preferences[addressKey] as String? ?? defaultAddress;
+                      final problem = _addressError(address, false);
+                      setState(() {
+                        if (problem == null) _testing.add(name);
+                        _tests[name] = problem ?? 'Checking $address…';
                       });
-                    }
-                  },
-            child: Text('Test $name connection'),
+                      if (problem == null) {
+                        widget.connection.send({
+                          'command': 'testHamlib',
+                          'daemon': name,
+                          'address': address,
+                          'model': values['model'] ?? model,
+                        });
+                      }
+                    },
+              child: Text('Test $name connection'),
+            ),
           ),
         ],
       ),
@@ -542,13 +550,19 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
         defaultAddress,
         validate: (value) => _addressError(value, autoStart),
       ),
-      SwitchListTile(
-        contentPadding: EdgeInsets.zero,
-        dense: true,
-        title: Text('Start $name automatically'),
-        subtitle: Text(status ?? 'Check the port when Satellite Station opens'),
-        value: autoStart,
-        onChanged: (value) => setState(() => values['autoStart'] = value),
+      Tooltip(
+        message:
+            'Check the saved endpoint at startup and launch $name if it is idle and unavailable.',
+        child: SwitchListTile(
+          contentPadding: EdgeInsets.zero,
+          dense: true,
+          title: Text('Start $name automatically'),
+          subtitle: Text(
+            status ?? 'Check the port when Satellite Station opens',
+          ),
+          value: autoStart,
+          onChanged: (value) => setState(() => values['autoStart'] = value),
+        ),
       ),
       _text(
         values,
@@ -576,15 +590,19 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
         for (final rate in rates) rate: rate.toString(),
       }),
       if (radio)
-        SwitchListTile(
-          dense: true,
-          contentPadding: EdgeInsets.zero,
-          title: const Text('Enable CAT PTT'),
-          subtitle: const Text(
-            'Applies when Satellite Station starts a new local rigctld',
+        Tooltip(
+          message:
+              'Allow software to key the transmitter through a newly started local rigctld.',
+          child: SwitchListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            title: const Text('Enable CAT PTT'),
+            subtitle: const Text(
+              'Applies when Satellite Station starts a new local rigctld',
+            ),
+            value: values['catPtt'] == true,
+            onChanged: (enabled) => setState(() => values['catPtt'] = enabled),
           ),
-          value: values['catPtt'] == true,
-          onChanged: (enabled) => setState(() => values['catPtt'] = enabled),
         ),
     ];
   }
@@ -710,20 +728,24 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                     _panel(1, [
                       Align(
                         alignment: AlignmentDirectional.centerStart,
-                        child: OutlinedButton.icon(
-                          onPressed: _locating ? null : _useDeviceLocation,
-                          icon: _locating
-                              ? const SizedBox.square(
-                                  dimension: 16,
-                                  child: CircularProgressIndicator(
-                                    strokeWidth: 2,
-                                  ),
-                                )
-                              : const Icon(Icons.my_location),
-                          label: Text(
-                            _locating
-                                ? 'Getting location…'
-                                : 'Use device location',
+                        child: Tooltip(
+                          message:
+                              'Fill the observer coordinates and altitude from this device when available.',
+                          child: OutlinedButton.icon(
+                            onPressed: _locating ? null : _useDeviceLocation,
+                            icon: _locating
+                                ? const SizedBox.square(
+                                    dimension: 16,
+                                    child: CircularProgressIndicator(
+                                      strokeWidth: 2,
+                                    ),
+                                  )
+                                : const Icon(Icons.my_location),
+                            label: Text(
+                              _locating
+                                  ? 'Getting location…'
+                                  : 'Use device location',
+                            ),
                           ),
                         ),
                       ),
@@ -759,10 +781,14 @@ class _StationSettingsDialogState extends State<StationSettingsDialog> {
                           ButtonSegment(
                             value: false,
                             label: Text('Coordinates'),
+                            tooltip:
+                                'Enter latitude and longitude in decimal degrees.',
                           ),
                           ButtonSegment(
                             value: true,
                             label: Text('Maidenhead grid'),
+                            tooltip:
+                                'Use the center of an amateur radio grid locator.',
                           ),
                         ],
                         selected: {_gridEntry},

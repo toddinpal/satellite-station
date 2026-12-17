@@ -6,11 +6,48 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:material_ui/material_ui.dart';
 import 'package:satellite_station/bridge.dart';
 import 'package:satellite_station/field_hardware.dart';
+import 'package:satellite_station/local_orbits.dart';
 import 'package:satellite_station/local_station_connection.dart';
 import 'package:satellite_station/ptt_button.dart';
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'field selection reuses Keps until two refresh intervals have passed',
+    () async {
+      final directory = await Directory.systemTemp.createTemp(
+        'satellite-selection-test',
+      );
+      addTearDown(() => directory.delete(recursive: true));
+      final feed = LocalOrbitFeed(
+        'Fixture',
+        Uri.parse('https://example.test/elements'),
+      );
+      var now = DateTime.utc(2019, 6, 5, 19);
+      var downloads = 0;
+      final cache = LocalOrbitCache(
+        directory,
+        now: () => now,
+        download: (_) async {
+          downloads++;
+          return _tle;
+        },
+      );
+      expect(await cache.refresh(feed, force: true), isTrue);
+      now = now.add(const Duration(hours: 3));
+      expect(cache.refreshForSelection(feed), isNull);
+      expect(cache.records([feed]).single.id, 25544);
+      expect(downloads, 1);
+      now = now.add(const Duration(hours: 1));
+      final refresh = cache.refreshForSelection(feed);
+      expect(refresh, isNotNull);
+      expect(cache.records([feed]).single.id, 25544);
+      expect(await refresh, isTrue);
+      expect(downloads, 2);
+      expect(cache.refreshForSelection(feed), isNull);
+    },
+  );
 
   testWidgets(
     'field PTT releases when a held touch is cancelled during setup',
@@ -64,7 +101,7 @@ void main() {
       );
       addTearDown(() => directory.delete(recursive: true));
       var downloads = 0;
-      final now = DateTime.utc(2019, 6, 5, 19);
+      var now = DateTime.utc(2019, 6, 5, 19);
       var station = LocalStationConnection(
         hardware: FieldHardware(),
         testDirectory: directory,
@@ -145,12 +182,14 @@ void main() {
       expect(imported['addedPresetId'], 'satnogs-mock-cw');
       await station.close();
 
+      Completer<String>? pendingDownload;
       station = LocalStationConnection(
         hardware: FieldHardware(),
         testDirectory: directory,
         now: () => now,
         download: (_) async {
           downloads++;
+          if (pendingDownload case final pending?) return pending.future;
           throw const SocketException('offline');
         },
       );
@@ -203,6 +242,25 @@ void main() {
       expect(preview['rangeKm'], isPositive);
       expect(preview['elements']['source'], 'AMSAT');
       expect(downloads, 1);
+
+      const track = {'command': 'live', 'source': 'amsat', 'noradId': 25544};
+      now = now.add(const Duration(hours: 3));
+      final queued = await event('phase', track);
+      expect(queued['phase'], anyOf('waiting', 'tracking'));
+      expect(downloads, 1);
+      await event('done', {'command': 'stop'});
+
+      now = now.add(const Duration(hours: 1));
+      pendingDownload = Completer<String>();
+      final due = await event('phase', track);
+      expect(due['phase'], anyOf('waiting', 'tracking'));
+      expect(downloads, 2);
+      final status = station.events.firstWhere(
+        (row) => row['type'] == 'orbitStatus',
+      );
+      pendingDownload.complete(_tle);
+      await status.timeout(const Duration(seconds: 5));
+      await event('done', {'command': 'stop'});
     },
   );
 

@@ -94,6 +94,62 @@ test("selecting a listed satellite reuses the current catalog download", async (
   assert.equal(downloads, 1);
 });
 
+test("preview uses cached Keps immediately and refreshes only a source two intervals behind", async (t) => {
+  const recentDirectory = await mkdtemp(join(tmpdir(), "satellite-preview-recent-"));
+  const overdueDirectory = await mkdtemp(join(tmpdir(), "satellite-preview-overdue-"));
+  t.after(() => Promise.all([recentDirectory, overdueDirectory].map(
+    (directory) => rm(directory, { recursive: true, force: true }),
+  )));
+  const now = Date.now();
+  const cached = { ...omm, EPOCH: new Date(now - 3_600_000).toISOString() };
+  const newer = { ...omm, EPOCH: new Date(now).toISOString() };
+  await Promise.all([
+    writeFile(join(recentDirectory, "amateur.json"), JSON.stringify({
+      downloadedAtMs: now - 3 * 3_600_000, records: [cached],
+    })),
+    writeFile(join(overdueDirectory, "amateur.json"), JSON.stringify({
+      downloadedAtMs: now - 5 * 3_600_000, records: [cached],
+    })),
+  ]);
+  let recentRequests = 0;
+  const recent = new OrbitSource(pathToFileURL(recentDirectory + sep), undefined, "celestrak", async (url) => {
+    recentRequests += 1;
+    const id = url.searchParams.get("CATNR");
+    return Response.json([id ? { ...newer, NORAD_CAT_ID: Number(id) } : newer]);
+  });
+  let overdueRequests = 0;
+  let started;
+  const requestStarted = new Promise((resolve) => { started = resolve; });
+  let finish;
+  const response = new Promise((resolve) => { finish = resolve; });
+  const overdue = new OrbitSource(pathToFileURL(overdueDirectory + sep), undefined, "celestrak", async () => {
+    overdueRequests += 1;
+    started();
+    return response;
+  });
+  const { signal } = new AbortController();
+  const recentMiss = await recent.previewSatellite(25544, signal);
+  assert.equal(recentMiss.elements, undefined);
+  assert.equal(recentMiss.update, undefined);
+
+  const merged = new MergedOrbitSource([recent, overdue], () => {});
+  const preview = await merged.previewSatellite(28492, signal);
+  assert.equal(preview.elements?.epochMs, Date.parse(cached.EPOCH));
+  assert.ok(preview.update);
+  await requestStarted;
+  const scheduled = overdue.refreshCatalog(signal, true);
+  finish(Response.json([newer]));
+  assert.equal((await preview.update)?.epochMs, now);
+  await scheduled;
+  assert.equal(overdueRequests, 1);
+  assert.equal(recentRequests, 0);
+
+  await recent.refreshCatalog(signal, true);
+  assert.equal(recentRequests, 1, "the normal schedule can refresh after one interval");
+  assert.equal((await recentMiss.initialLookup())?.noradId, 25544);
+  assert.equal(recentRequests, 2, "a satellite with no cached record can be fetched once");
+});
+
 test("switching between catalog views shares a cold download and uses cached Keps afterwards", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "satellite-catalog-views-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -269,6 +325,7 @@ test("live tracking starts at acquisition and samples wall time until loss of si
   const pass = findPass(profile, profile.fromMs, 10, 1);
   let now = pass.startMs - 2_000;
   let connectedAt = 0;
+  let elementLoads = 0;
   const samples = [];
   const { signal } = new AbortController();
   await trackLivePass({
@@ -277,11 +334,14 @@ test("live tracking starts at acquisition and samples wall time until loss of si
     minimumElevation: 10,
     stepMs: 30_000,
     signal,
-    loadElements: async () => ({
-      orbit: profile.orbit,
-      epochMs: profile.fromMs,
-      refreshAtMs: pass.endMs + 10_000,
-    }),
+    loadElements: async () => {
+      elementLoads++;
+      return {
+        orbit: profile.orbit,
+        epochMs: profile.fromMs,
+        refreshAtMs: pass.startMs + 10_000,
+      };
+    },
     planned: () => {},
     begin: async () => { connectedAt = now; },
     sample: async (timeMs, track) => {
@@ -297,6 +357,7 @@ test("live tracking starts at acquisition and samples wall time until loss of si
   assert.ok(samples.length > 2);
   assert.ok(samples.at(-1) < pass.endMs);
   assert.ok(now >= pass.endMs - 1);
+  assert.equal(elementLoads, 1);
 });
 
 test("upcoming AOS skips the current pass and queues the next prediction", async () => {

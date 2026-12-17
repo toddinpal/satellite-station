@@ -435,6 +435,9 @@ test("desktop and phone can independently preview upcoming satellites below the 
     Date.now = () => now() + offset;
     OrbitSource.prototype.satellite = async () => ({ orbit: profile.orbit, name: profile.name,
       source: "AMSAT", epochMs: time, refreshAtMs: time + 60000 });
+    OrbitSource.prototype.previewSatellite = async (...args) => ({
+      elements: await OrbitSource.prototype.satellite(...args),
+    });
   `;
   const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(bootstrap)}`,
     "dist/desktop.js", "profiles/station-example.json", "--gateway-engine"], { stdio: ["pipe", "pipe", "pipe"] });
@@ -445,6 +448,15 @@ test("desktop and phone can independently preview upcoming satellites below the 
   const ready = await next();
   assert.equal(ready.viewOnlyBrowsing, true);
   assert.equal(ready.groups.find((group) => group.id === "fm").savedIds[0], 25544);
+  child.stdin.write(JSON.stringify({ command: "announcementSchedule", satelliteIds: [25544],
+    minimumElevation: 0, requestId: 3, gatewayOrigin: "phone", browseSession: "fixture-phone" }) + "\n");
+  const announcements = await next();
+  assert.equal(announcements.type, "announcementSchedule");
+  assert.equal(announcements.requestId, 3);
+  assert.equal(announcements.browseSession, "fixture-phone");
+  assert.deepEqual(announcements.unavailable, []);
+  assert.ok(announcements.rows.length > 0);
+  assert.ok(announcements.rows.every((row) => row.noradId === 25544));
   child.stdin.write('{"command":"preview","noradId":25544,"requestId":4}\n');
   const first = await next();
   const second = await next();
@@ -492,11 +504,13 @@ const liveBootstrap = `
   const now = Date.now;
   const offset = time - now();
   Date.now = () => now() + offset;
-  OrbitSource.prototype.satellite = async () => ({ orbit: profile.orbit, name: profile.name,
-    source: "CelesTrak", epochMs: time, refreshAtMs: time + 60000 });
+  const elements = { orbit: profile.orbit, name: profile.name,
+    source: "CelesTrak", epochMs: time, refreshAtMs: time + 60000 };
+  OrbitSource.prototype.satellite = async () => elements;
+  OrbitSource.prototype.previewSatellite = async () => ({ elements });
 `;
 
-test("Track Live programs receive CAT while the satellite is still below the horizon", { timeout: 8_000 }, async (t) => {
+test("Track Live tunes below the horizon from cached Keps while a refresh is pending", { timeout: 8_000 }, async (t) => {
   const commands = [];
   const server = createServer((socket) => {
     createInterface({ input: socket }).on("line", (line) => {
@@ -508,7 +522,11 @@ test("Track Live programs receive CAT while the satellite is still below the hor
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
-  const beforePass = liveBootstrap.replace(".startMs + 10000", ".startMs - 120000");
+  const beforePass = liveBootstrap.replace(".startMs + 10000", ".startMs - 120000")
+    .replace("refreshAtMs: time + 60000", "refreshAtMs: time - 60000") + `
+      OrbitSource.prototype.previewSatellite = async () => ({ elements, update: new Promise(() => {}) });
+      OrbitSource.prototype.satellite = async () => { throw Error("Track Live bypassed the cache"); };
+    `;
   const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(beforePass)}`,
     "dist/desktop.js", "profiles/station-example.json"], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = once(child, "close");
@@ -617,6 +635,7 @@ test("desktop FT-991 CAT applies FM and resumes during the same pass after the H
   const directory = await mkdtemp(join(tmpdir(), "satellite-ft991-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const stationPath = join(directory, "ft991-station.json");
+  const diagnosticsPath = join(directory, "station.cat.jsonl");
   const station = JSON.parse(await readFile("profiles/station-example.json", "utf8"));
   station.satellites[0].downlinkMode = "FM";
   station.satellites[0].uplinkMode = "USB";
@@ -632,8 +651,9 @@ test("desktop FT-991 CAT applies FM and resumes during the same pass after the H
       else if (line === "+\\dump_caps") socket.write("Model name: FT-991\nRPRT 0\n");
       else if (line === "+\\send_raw ; TX;") socket.write("Send raw answer: TX0;\nRPRT 0\n");
       else if (line === "+\\send_raw ; EX074;") socket.write("Send raw answer: EX0740;\nRPRT 0\n");
-      else if (line === "+m VFOA") {
-        socket.write(`Mode: ${mode}\nRPRT 0\n`);
+      else if (line === "+v") socket.write("VFO: VFOA\nRPRT 0\n");
+      else if (line === "+\\send_raw ; IF;") {
+        socket.write(`Send raw answer: IF004437800000+000000${mode === "FM" ? "4" : "2"}00000;\nRPRT 0\n`);
         if (mode === "FM" && closeFirstSocket) {
           closeFirstSocket = false;
           socket.end();
@@ -650,7 +670,8 @@ test("desktop FT-991 CAT applies FM and resumes during the same pass after the H
   await once(server, "listening");
   t.after(() => server.close());
   const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(liveBootstrap)}`,
-    "dist/desktop.js", stationPath, "--start-hamlib"], { stdio: ["pipe", "pipe", "pipe"] });
+    "dist/desktop.js", stationPath, "--start-hamlib"], { stdio: ["pipe", "pipe", "pipe"],
+    env: { ...process.env, SATELLITE_STATION_CAT_LOG: diagnosticsPath } });
   const exited = once(child, "close");
   t.after(() => { if (child.exitCode === null) child.kill(); });
   const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -679,11 +700,20 @@ test("desktop FT-991 CAT applies FM and resumes during the same pass after the H
   child.stdin.end('{"command":"stop"}\n');
   await nextMatching((event) => event.type === "done");
   assert.equal((await exited)[0], 0);
+  const records = (await readFile(diagnosticsPath, "utf8")).trim().split("\n").map(JSON.parse);
+  assert.ok(records.some((record) => record.event === "start" && record.downlinkMode === "FM"));
+  assert.ok(records.some((record) => record.event === "tuning-failed" && record.retry &&
+    record.commands.some((entry) => entry.command === "M VFOA FM 0" && entry.response.includes("RPRT 0"))));
+  assert.equal(records.at(-1).event, "finished");
 });
 
-test("desktop FT-991 Split CAT resumes after a transmit-status timeout without keying or resetting split", { timeout: 20000 }, async (t) => {
+for (const queued of [true, false]) {
+test(`FT-991 Split CAT restores both VFOs with PTT disabled during a ${queued ? "queued" : "live"} pass`,
+  { timeout: 25000 }, async (t) => {
   const commands = [];
   const frequencies = { VFOA: 437_800_000, VFOB: 145_990_000 };
+  const modes = { VFOA: "2", VFOB: "1" };
+  let cachedMode = "USB";
   let split = false;
   let timedOut = false;
   let connections = 0;
@@ -695,26 +725,36 @@ test("desktop FT-991 Split CAT resumes after a transmit-status timeout without k
       const [verb, vfo, value] = line.split(" ");
       let reply = "RPRT 0";
       if (line === "\\chk_vfo") reply = "1";
+      else if (line === "+\\get_conf ptt_type") reply = `ptt_type=${!queued && connection === 2 ? "RIG" : "None"}\nRPRT 0`;
       else if (line === "+\\get_info") reply = "Info: FT-991\nRPRT 0";
       else if (line === "+\\dump_caps") {
         reply = "Model name: FT-991\nVFO list: VFOA VFOB\nHas targetable VFO: Y\nCan set Split VFO: Y\nCan get Split VFO: Y\nRPRT 0";
       } else if (line === "+\\send_raw ; TX;") {
         if (split && connection === 1 && !timedOut) {
           timedOut = true;
+          if (queued) socket.destroy();
           return;
         }
-        const transmitting = connection === 2 && !resumedStatus;
-        if (connection === 2) resumedStatus = true;
+        const recovery = connection === (queued ? 2 : 3);
+        const transmitting = recovery && !resumedStatus;
+        if (recovery) resumedStatus = true;
         reply = `Send raw answer: TX${Number(transmitting)};\nRPRT 0`;
       } else if (line === "+\\send_raw ; FT;") reply = `Send raw answer: FT${Number(split)};\nRPRT 0`;
       else if (line === "+\\send_raw ; EX074;") reply = "Send raw answer: EX0740;\nRPRT 0";
       else if (line === "+\\send_raw ; IF;" || line === "+\\send_raw ; OI;") {
         const register = line.slice(-3, -1);
         const hz = String(frequencies[register === "IF" ? "VFOA" : "VFOB"]).padStart(9, "0");
-        reply = `Send raw answer: ${register}004${hz}+000000400000;\nRPRT 0`;
+        reply = `Send raw answer: ${register}004${hz}+000000${modes[register === "IF" ? "VFOA" : "VFOB"]}00000;\nRPRT 0`;
+      } else if (line === "+\\send_raw 0 SV;") {
+        [frequencies.VFOA, frequencies.VFOB] = [frequencies.VFOB, frequencies.VFOA];
+        [modes.VFOA, modes.VFOB] = [modes.VFOB, modes.VFOA];
+      } else if (line === "M VFOA FM 0") {
+        modes.VFOA = "4";
+        cachedMode = "FM";
       } else if (line === "+v") reply = "VFO: VFOA\nRPRT 0";
       else if (verb === "+s") reply = `Split: ${Number(split)}\nTX VFO: ${split ? "VFOB" : "VFOA"}\nRPRT 0`;
-      else if (verb === "+m") reply = "Mode: FM\nPassband: 0\nRPRT 0";
+      // Just as on the real radio, a raw swap does not invalidate this reply.
+      else if (verb === "+m") reply = `Mode: ${cachedMode}\nPassband: 0\nRPRT 0`;
       else if (verb === "+f") reply = `Frequency: ${frequencies[vfo]}\nRPRT 0`;
       else if (verb === "F") frequencies[vfo] = Number(value);
       else if (verb === "S") split = value === "1";
@@ -725,7 +765,8 @@ test("desktop FT-991 Split CAT resumes after a transmit-status timeout without k
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => server.close());
-  const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(liveBootstrap)}`,
+  const clock = queued ? liveBootstrap.replace(".startMs + 10000", ".startMs - 120000") : liveBootstrap;
+  const child = spawn(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(clock)}`,
     "dist/desktop.js", "profiles/station-example.json", "--start-hamlib"], { stdio: ["pipe", "pipe", "pipe"] });
   const exited = once(child, "close");
   t.after(() => { if (child.exitCode === null) child.kill(); });
@@ -739,29 +780,47 @@ test("desktop FT-991 Split CAT resumes after a transmit-status timeout without k
     }
   }
   await nextMatching((event) => event.type === "ready");
-  child.stdin.write(JSON.stringify({ command: "live", noradId: 25544, vfo: "VFOA", splitCat: true,
+  child.stdin.write(JSON.stringify({ command: "live", noradId: 25544, vfo: "VFOA", splitCat: true, pttDisabled: true,
     txUpdateIntervalSeconds: 120, rig: `127.0.0.1:${server.address().port}` }) + "\n");
   const initial = await nextMatching((event) => event.type === "sample" && event.catTx !== undefined);
-  await nextMatching((event) => event.type === "notice" && /timed out responding.*Retrying during the pass/.test(event.message));
-  await nextMatching((event) => event.type === "sample" && event.catPaused);
+  assert.equal(initial.beforeAos === true, queued);
+  assert.deepEqual(modes, { VFOA: "4", VFOB: "4" });
+  await nextMatching((event) => event.type === "notice" && /Split CAT reconnecting.*Retrying during the pass/.test(event.message));
+  const outage = await nextMatching((event) => event.type === "sample" && event.catRecovering);
+  assert.equal(outage.beforeAos === true, queued);
+  assert.equal(outage.cat, undefined);
+  assert.equal(outage.catTx, undefined);
+  assert.equal(outage.remoteVoiceReady, false);
+  if (!queued) {
+    await nextMatching((event) => event.type === "notice" && /PTT type None/.test(event.message));
+    assert.deepEqual(commands.filter(({ connection }) => connection === 2).map(({ line }) => line),
+      ["\\chk_vfo", "+\\get_conf ptt_type"]);
+  }
+  await nextMatching((event) => event.type === "sample" && event.catPaused && event.catRecovering);
   await nextMatching((event) => event.type === "notice" && /Split CAT reconnected/.test(event.message));
   const resumed = await nextMatching((event) => event.type === "sample" && event.catTx !== undefined);
   assert.equal(resumed.cat, resumed.rxHz);
-  assert.equal(resumed.catTx, initial.catTx);
-  assert.equal(connections, 2);
-  const reconnectCommands = commands.filter(({ connection }) => connection === 2).map(({ line }) => line);
+  assert.equal(resumed.catTx, resumed.txHz);
+  assert.equal(resumed.beforeAos === true, queued);
+  assert.equal(resumed.remoteVoiceReady, false);
+  assert.equal(connections, queued ? 2 : 3);
+  const reconnectCommands = commands.filter(({ connection }) => connection === connections).map(({ line }) => line);
+  assert.deepEqual(reconnectCommands.slice(0, 2), ["\\chk_vfo", "+\\get_conf ptt_type"]);
   const firstStatus = reconnectCommands.indexOf("+\\send_raw ; TX;");
   assert.ok(firstStatus >= 0);
   assert.equal(reconnectCommands[firstStatus + 1], "+\\send_raw ; TX;");
-  assert.ok(reconnectCommands.every((line) => !/^(?:F VFOB |M |S |V )/.test(line)));
+  assert.ok(reconnectCommands.slice(0, firstStatus + 1).every((line) => !/^(?:F |M |S |V )/.test(line)));
+  assert.ok(reconnectCommands.includes(`F VFOB ${resumed.txHz}`));
+  assert.ok(reconnectCommands.includes(`F VFOA ${resumed.rxHz}`));
   child.stdin.end('{"command":"stop"}\n');
   await nextMatching((event) => event.type === "done");
   assert.equal((await exited)[0], 0);
   assert.equal(split, false);
   assert.deepEqual(commands.map(({ line }) => line).filter((line) => line.startsWith("S ")),
-    ["S VFOA 1 VFOB", "S VFOA 0 VFOA"]);
-  assert.ok(commands.every(({ line }) => !/^(?:T |\\set_ptt)/.test(line)));
+    ["S VFOA 1 VFOB", "S VFOA 1 VFOB", "S VFOA 0 VFOA"]);
+  assert.ok(commands.every(({ line }) => !/^(?:T |\\set_ptt|\+\\send_raw 0 TX)/.test(line)));
 });
+}
 
 test("desktop Return Home at LOS stops tracking before homing and respects Stop pass", { timeout: 20000 }, async (t) => {
   for (const stopEarly of [false, true]) {

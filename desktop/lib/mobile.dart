@@ -20,11 +20,13 @@ import 'station_theme.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
-  runApp(const MobileStation());
+  runApp(const MobileStation(checkReleaseAtStartup: fetchLatestStationRelease));
 }
 
 class MobileStation extends StatefulWidget {
-  const MobileStation({super.key});
+  const MobileStation({super.key, this.checkReleaseAtStartup});
+
+  final Future<StationRelease> Function()? checkReleaseAtStartup;
 
   @override
   State<MobileStation> createState() => _MobileStationState();
@@ -34,6 +36,9 @@ class _MobileStationState extends State<MobileStation> {
   static const _store = MethodChannel('satellite_station/pairing');
   final _pairingCode = TextEditingController();
   final _catalog = FieldCatalog();
+  final _pairingNavigator = GlobalKey<NavigatorState>();
+  final _fieldNavigator = GlobalKey<NavigatorState>();
+  final _remoteNavigator = GlobalKey<NavigatorState>();
   late final _package = PackageInfo.fromPlatform();
   late final AppLifecycleListener _catalogLifecycle;
   MobileStationConnection? _station;
@@ -181,9 +186,28 @@ class _MobileStationState extends State<MobileStation> {
 
   @override
   Widget build(BuildContext context) {
+    final app = _buildApp();
+    final checkRelease = widget.checkReleaseAtStartup;
+    if (checkRelease == null) return app;
+    return StartupUpdateCheck(
+      navigator: () =>
+          (_local != null
+                  ? _fieldNavigator
+                  : _station != null
+                  ? _remoteNavigator
+                  : _pairingNavigator)
+              .currentState,
+      installed: _package,
+      checkRelease: checkRelease,
+      child: app,
+    );
+  }
+
+  Widget _buildApp() {
     if (_local case final local?) {
       return StationApp(
         key: ObjectKey(local),
+        navigatorKey: _fieldNavigator,
         androidBackground: true,
         connection: local,
         remoteActions: _FieldActions(
@@ -195,6 +219,7 @@ class _MobileStationState extends State<MobileStation> {
     if (_station case final station?) {
       return StationApp(
         key: ObjectKey(station),
+        navigatorKey: _remoteNavigator,
         androidBackground: true,
         connection: station,
         remoteActions: _ReceiveControls(
@@ -205,6 +230,7 @@ class _MobileStationState extends State<MobileStation> {
       );
     }
     return MaterialApp(
+      navigatorKey: _pairingNavigator,
       title: stationAppName,
       debugShowCheckedModeBanner: false,
       theme: stationTheme(),
@@ -344,14 +370,21 @@ class _FieldActions extends StatelessWidget {
           spacing: 10,
           crossAxisAlignment: WrapCrossAlignment.center,
           children: [
-            FilledButton.icon(
-              onPressed: hardware.voiceHeld ? null : hardware.listen,
-              icon: Icon(
-                hardware.listening
-                    ? Icons.volume_off_outlined
-                    : Icons.headphones_outlined,
+            Tooltip(
+              message: hardware.listening
+                  ? 'Mute audio from the connected radio.'
+                  : 'Play receive audio from the radio connected to this device.',
+              child: FilledButton.icon(
+                onPressed: hardware.voiceHeld ? null : hardware.listen,
+                icon: Icon(
+                  hardware.listening
+                      ? Icons.volume_off_outlined
+                      : Icons.headphones_outlined,
+                ),
+                label: Text(
+                  hardware.listening ? 'Mute receive audio' : 'Listen',
+                ),
               ),
-              label: Text(hardware.listening ? 'Mute receive audio' : 'Listen'),
             ),
             PttButton(
               enabled: hardware.voiceReady || hardware.voiceHeld,
@@ -712,31 +745,43 @@ class _ReceiveControlsState extends State<_ReceiveControls> {
               child: const Text('Use this device'),
             ),
           if (_control case final status? when status['allowed'] != true)
-            FilledButton(
-              style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
-              onPressed: widget.station.connected && !_requestingControl
-                  ? _takeControl
-                  : null,
-              child: Text(
-                status['waiting'] == true ? 'Cancel takeover' : 'Take control',
+            Tooltip(
+              message: status['waiting'] == true
+                  ? 'Cancel the pending station takeover.'
+                  : 'Request control of the radio and rotator. An active desktop pass gives you takeover options.',
+              child: FilledButton(
+                style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
+                onPressed: widget.station.connected && !_requestingControl
+                    ? _takeControl
+                    : null,
+                child: Text(
+                  status['waiting'] == true
+                      ? 'Cancel takeover'
+                      : 'Take control',
+                ),
               ),
             ),
-          FilledButton.tonalIcon(
-            style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
-            onPressed: !widget.station.connected || _voiceInUse
-                ? null
-                : _client == null
-                ? _listen
-                : _stop,
-            icon: Icon(
-              _playing ? Icons.volume_up_outlined : Icons.headphones_outlined,
-            ),
-            label: Text(
-              _playing
-                  ? 'Mute audio'
+          Tooltip(
+            message: _client == null
+                ? 'Play receive audio streamed from the remote station.'
+                : 'Stop the remote receive audio stream.',
+            child: FilledButton.tonalIcon(
+              style: FilledButton.styleFrom(minimumSize: const Size(0, 48)),
+              onPressed: !widget.station.connected || _voiceInUse
+                  ? null
                   : _client == null
-                  ? 'Listen'
-                  : 'Cancel audio',
+                  ? _listen
+                  : _stop,
+              icon: Icon(
+                _playing ? Icons.volume_up_outlined : Icons.headphones_outlined,
+              ),
+              label: Text(
+                _playing
+                    ? 'Mute audio'
+                    : _client == null
+                    ? 'Listen'
+                    : 'Cancel audio',
+              ),
             ),
           ),
           HoldToTalk(

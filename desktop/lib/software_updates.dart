@@ -6,6 +6,7 @@ import 'dart:io';
 import 'package:material_ui/material_ui.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:pub_semver/pub_semver.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 const _project = '/toddinpal/satellite-station';
@@ -91,6 +92,99 @@ Future<StationRelease> fetchLatestStationRelease() async {
   } finally {
     client.close(force: true);
   }
+}
+
+class StartupUpdateCheck extends StatefulWidget {
+  const StartupUpdateCheck({
+    super.key,
+    required this.navigator,
+    required this.child,
+    this.installed,
+    this.checkRelease = fetchLatestStationRelease,
+  });
+
+  final NavigatorState? Function() navigator;
+  final Widget child;
+  final Future<PackageInfo>? installed;
+  final Future<StationRelease> Function() checkRelease;
+
+  @override
+  State<StartupUpdateCheck> createState() => _StartupUpdateCheckState();
+}
+
+class _StartupUpdateCheckState extends State<StartupUpdateCheck> {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_check());
+    });
+  }
+
+  Future<void> _check() async {
+    try {
+      final installed = await (widget.installed ?? PackageInfo.fromPlatform());
+      if (!mounted || _releaseVersion(installed.version) == null) return;
+      final release = await widget.checkRelease();
+      if (!mounted ||
+          (release.compareToInstalled(installed.version) ?? 0) <= 0) {
+        return;
+      }
+      final preferences = await SharedPreferences.getInstance();
+      final key = 'startupUpdatePrompted.${release.version}';
+      if (!mounted || preferences.getBool(key) == true) return;
+      if (widget.navigator() == null || !await preferences.setBool(key, true)) {
+        return;
+      }
+      if (!mounted) return;
+      final navigator = widget.navigator();
+      if (navigator == null || !navigator.mounted) return;
+      final openDownload = await showDialog<bool>(
+        context: navigator.context,
+        builder: (context) => AlertDialog(
+          title: const Text('Satellite Station update available'),
+          content: Text(
+            'Version ${release.version} is available. '
+            'You’re running ${installed.version}.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: const Text('Skip this version'),
+            ),
+            FilledButton.icon(
+              onPressed: () => Navigator.pop(context, true),
+              icon: const Icon(Icons.open_in_new, size: 16),
+              label: const Text('Download update'),
+            ),
+          ],
+        ),
+      );
+      if (!mounted || openDownload != true) return;
+      await _openStartupDownload(release.download);
+    } on Exception {
+      // The startup check should never interrupt station operation.
+    }
+  }
+
+  Future<void> _openStartupDownload(Uri url) async {
+    try {
+      if (await launchUrl(url, mode: LaunchMode.externalApplication)) return;
+    } on Exception {
+      // The manually accessible download link remains available.
+    }
+    if (!mounted) return;
+    final navigator = widget.navigator();
+    if (navigator == null || !navigator.mounted) return;
+    ScaffoldMessenger.maybeOf(navigator.context)?.showSnackBar(
+      const SnackBar(
+        content: Text('Couldn’t open the download link. Try again in Updates.'),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => widget.child;
 }
 
 class StationUpdatesButton extends StatelessWidget {

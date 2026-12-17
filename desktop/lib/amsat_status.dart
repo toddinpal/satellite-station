@@ -115,6 +115,20 @@ class AmsatStatusFeed {
     ];
   }
 
+  DateTime? issLastHeard(String mode, DateTime now) {
+    DateTime? latest;
+    for (final report in observations.followedBy(lastHeard ?? const [])) {
+      if (_issServices[report.name] != mode ||
+          (report.noradId != null && report.noradId != 25544) ||
+          report.status != 'Heard' ||
+          report.at.isAfter(now)) {
+        continue;
+      }
+      if (latest == null || report.at.isAfter(latest)) latest = report.at;
+    }
+    return latest;
+  }
+
   List<AmsatObservation> forSatellite({
     required int noradId,
     required String name,

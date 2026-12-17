@@ -494,18 +494,20 @@ class LocalStationConnection implements StationConnection {
             'requestId': requestId,
             ...result,
           });
-        case 'operatorReport':
-          final kind = request['kind'];
+        case 'operatorReport' || 'announcementSchedule':
+          final announcements = operation == 'announcementSchedule';
+          final kind = announcements ? 'passes' : request['kind'];
           if (kind != 'passes' && kind != 'positions') {
             throw StateError(
               'Celestial ephemerides require the station engine.',
             );
           }
-          final ids =
-              (request['priorityIds'] as List?)?.cast<int>() ??
-              (kind == 'passes' && request['allSaved'] == true
-                  ? _saved.toList()
-                  : [request['noradId'] as int]);
+          final ids = announcements
+              ? (request['satelliteIds'] as List).cast<int>()
+              : (request['priorityIds'] as List?)?.cast<int>() ??
+                    (kind == 'passes' && request['allSaved'] == true
+                        ? _saved.toList()
+                        : [request['noradId'] as int]);
           final available = await _elements(request);
           final observer = _site();
           final time = now();
@@ -513,7 +515,11 @@ class LocalStationConnection implements StationConnection {
               DateTime.tryParse(request['from'] as String? ?? '')?.toUtc() ??
               time;
           final until = from.add(
-            Duration(hours: (request['hours'] as int? ?? 24).clamp(1, 168)),
+            Duration(
+              hours: announcements
+                  ? 3
+                  : (request['hours'] as int? ?? 24).clamp(1, 168),
+            ),
           );
           final step = Duration(
             minutes: (request['stepMinutes'] as int? ?? 5).clamp(1, 60),
@@ -543,7 +549,7 @@ class LocalStationConnection implements StationConnection {
             kind == 'passes',
           );
           _emit({
-            'type': 'operatorReport',
+            'type': operation,
             'requestId': requestId,
             'rows': rows,
             'unavailable': unavailable,
@@ -624,14 +630,49 @@ class LocalStationConnection implements StationConnection {
     }
   }
 
+  Future<({LocalElements record, Future<LocalElements?>? update})?>
+  _selectCachedElements(StationMessage request, bool Function() current) async {
+    final id = request['noradId'] as int;
+    final (feeds: feeds, provider: provider) = _feeds(request);
+    await _cache.restore(feeds);
+    if (!current()) return null;
+    LocalElements? usableRecord() {
+      final record = newestLocalElements(_cache.records(feeds))[id];
+      return record != null && record.freshAt(now()) ? record : null;
+    }
+
+    final cached = usableRecord();
+    final downloads = feeds
+        .map(_cache.refreshForSelection)
+        .whereType<Future<bool>>()
+        .toList();
+    final update = downloads.isEmpty
+        ? null
+        : Future.wait(downloads).then((results) {
+            if (!current()) return null;
+            if (results.any((ok) => ok)) _orbitStatus(feeds, provider);
+            return usableRecord();
+          });
+    final record = cached ?? await update;
+    if (!current()) return null;
+    if (record == null) {
+      throw StateError(
+        'No current Keplerian elements for NORAD $id in the selected sources.',
+      );
+    }
+    return (record: record, update: cached == null ? null : update);
+  }
+
   Future<void> _previewSatellite(StationMessage request, int generation) async {
     final requestId = request['requestId'];
     try {
       final observer = _site();
-      final record = _targetElements(
-        await _elements(request),
-        request['noradId'] as int,
+      final selected = await _selectCachedElements(
+        request,
+        () => !_closed && generation == _previewGeneration,
       );
+      if (selected == null) return;
+      final (record: record, update: update) = selected;
       final minimum = _minimum(request);
       final at = now();
       var start = _passStart(request, at).subtract(const Duration(seconds: 1));
@@ -644,12 +685,13 @@ class LocalStationConnection implements StationConnection {
       );
       final target = _target(request);
       void tick() {
+        if (_closed || generation != _previewGeneration) return;
         final time = now();
         if (!record.freshAt(time) ||
             (pass != null && time.isAfter(pass.set.utc))) {
           _preview?.cancel();
           final next = {...request}..remove('startsAt');
-          unawaited(_previewSatellite(next, generation));
+          unawaited(_previewSatellite(next, ++_previewGeneration));
           return;
         }
         _emit({
@@ -662,7 +704,20 @@ class LocalStationConnection implements StationConnection {
       }
 
       tick();
+      if (generation != _previewGeneration) return;
       _preview = Timer.periodic(const Duration(seconds: 1), (_) => tick());
+      if (update != null) {
+        unawaited(
+          update.then((latest) {
+            if (_closed || generation != _previewGeneration) return;
+            if (latest != null &&
+                latest.elements.epoch.isAfter(record.elements.epoch)) {
+              _preview?.cancel();
+              unawaited(_previewSatellite(request, ++_previewGeneration));
+            }
+          }),
+        );
+      }
     } catch (error) {
       if (generation == _previewGeneration) {
         _emit({
@@ -684,9 +739,16 @@ class LocalStationConnection implements StationConnection {
           )
         : _site();
     final id = replay ? 25544 : request['noradId'] as int;
+    final selected = replay
+        ? null
+        : await _selectCachedElements(
+            request,
+            () => !_closed && generation == _liveGeneration,
+          );
+    if (!replay && selected == null) return;
     final record = replay
         ? parseLocalElements(_demoTle, 'Historical demo').single
-        : _targetElements(await _elements(request), id);
+        : selected!.record;
     final minimum = replay ? 0.0 : _minimum(request);
     var start = replay
         ? DateTime.utc(2019, 6, 5, 19)

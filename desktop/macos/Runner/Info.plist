@@ -30,6 +30,8 @@
 	<string>MainMenu</string>
 	<key>NSLocationUsageDescription</key>
 	<string>Use this Mac’s location to fill in the station’s observer coordinates.</string>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>Read antenna orientation from a nearby WitMotion sensor.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 </dict>

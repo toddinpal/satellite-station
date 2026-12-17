@@ -38,6 +38,22 @@ export interface HamlibEndpoint {
 }
 
 export class HamlibTransportError extends Error {}
+export class HamlibPttConfigurationError extends Error {}
+
+function checkCatTransport(result: string | undefined, operation: string) {
+  if (result === "RPRT -5" || result === "RPRT -6") {
+    throw new HamlibTransportError(`${operation} (${result}).`);
+  }
+}
+
+export type HamlibTrace = {
+  at: string;
+  command: string;
+  ms: number;
+  response: string[];
+  error?: string;
+};
+type TraceHamlib = (entry: HamlibTrace) => void;
 
 function capabilityModelId(caps: string[]) {
   const digits = caps.find((line) => /^Caps dump for model:/i.test(line))
@@ -65,18 +81,7 @@ export async function requirePttDisabled(endpoint: HamlibEndpoint): Promise<void
 export async function requirePttMode(endpoint: HamlibEndpoint, mode: "None" | "Rig"): Promise<void> {
   const connection = await HamlibConnection.connect(endpoint, "rigctld");
   try {
-    const configured = await connection.extended("\\get_conf ptt_type");
-    const expected = mode.toLowerCase();
-    if (configured.at(-1) === "RPRT 0") {
-      const values = configured.flatMap((line) => /^ptt_type\s*=\s*(\S+)$/i.exec(line)?.[1] ?? []);
-      if (values.length === 1 && values[0].toLowerCase() === expected) return;
-    } else if (configured.at(-1) === "RPRT -4" || configured.at(-1) === "RPRT -11") {
-      // Older daemons may expose an exact mode only through the capability report.
-      const caps = await connection.extended("\\dump_caps", 64 * 1024);
-      const values = caps.flatMap((line) => /^PTT type:\s*(\S+)$/i.exec(line)?.[1] ?? []);
-      if (caps.at(-1) === "RPRT 0" && values.length === 1 && values[0].toLowerCase() === expected) return;
-    }
-    throw new Error("Mobile CAT requires rigctld to report PTT type " + mode + ".");
+    await connection.requirePttMode(mode);
   } finally {
     connection.close();
   }
@@ -85,16 +90,18 @@ export async function requirePttMode(endpoint: HamlibEndpoint, mode: "None" | "R
 class HamlibConnection {
   private busy = false;
 
-  private constructor(private readonly socket: Socket, private readonly daemon: string) {
+  private constructor(private readonly socket: Socket, private readonly daemon: string,
+    readonly trace?: TraceHamlib) {
     // Per-request listeners report errors while a command is in flight.
     // Between commands, the next request observes the destroyed socket.
     socket.on("error", () => {});
   }
 
-  static async connect(endpoint: HamlibEndpoint, daemon: string, signal?: AbortSignal): Promise<HamlibConnection> {
+  static async connect(endpoint: HamlibEndpoint, daemon: string, signal?: AbortSignal,
+    trace?: TraceHamlib): Promise<HamlibConnection> {
     signal?.throwIfAborted();
     const socket = createConnection({ ...endpoint, signal });
-    const connection = new HamlibConnection(socket, daemon);
+    const connection = new HamlibConnection(socket, daemon, trace);
     try {
       await once(socket, "connect", { signal: AbortSignal.timeout(TIMEOUT_MS) });
       socket.setNoDelay(true);
@@ -118,6 +125,23 @@ class HamlibConnection {
     return this.request(`+${command}`, (line) => /^RPRT -?\d+$/.test(line), maxBytes);
   }
 
+  async requirePttMode(mode: "None" | "Rig"): Promise<void> {
+    const configured = await this.extended("\\get_conf ptt_type");
+    const result = configured.at(-1);
+    checkCatTransport(result, "Could not read the rigctld PTT configuration");
+    const matches = (values: string[]) => values.length === 1 && values[0].toLowerCase() === mode.toLowerCase();
+    if (result === "RPRT 0") {
+      if (matches(configured.flatMap((line) => /^ptt_type\s*=\s*(\S+)$/i.exec(line)?.[1] ?? []))) return;
+    } else if (result === "RPRT -4" || result === "RPRT -11") {
+      // Older daemons may expose an exact mode only through the capability report.
+      const caps = await this.extended("\\dump_caps", 64 * 1024);
+      checkCatTransport(caps.at(-1), "Could not read the rigctld PTT configuration");
+      if (caps.at(-1) === "RPRT 0" &&
+          matches(caps.flatMap((line) => /^PTT type:\s*(\S+)$/i.exec(line)?.[1] ?? []))) return;
+    }
+    throw new HamlibPttConfigurationError("CAT requires rigctld to report PTT type " + mode + ".");
+  }
+
   private request(command: string, isLastLine: (line: string) => boolean, maxBytes = 1024): Promise<string[]> {
     const socket = this.socket;
     if (socket.destroyed || !socket.writable) {
@@ -125,11 +149,19 @@ class HamlibConnection {
     }
     if (this.busy) return Promise.reject(new Error(`A ${this.daemon} command is already in flight.`));
     this.busy = true;
+    const started = this.trace && performance.now();
     return new Promise((resolve, reject) => {
       const lines: string[] = [];
       let buffer = "";
       let bytes = 0;
       const timeout = setTimeout(() => fail(`timed out responding to ${command}`), TIMEOUT_MS);
+
+      const trace = (error?: string) => {
+        if (started === undefined) return;
+        const response = lines.length <= 8 ? lines : [...lines.slice(0, 3), ...lines.slice(-3)];
+        this.trace?.({ at: new Date().toISOString(), command, ms: Math.round(performance.now() - started),
+          response: response.map((line) => line.slice(0, 240)), error });
+      };
 
       const finish = () => {
         this.busy = false;
@@ -141,6 +173,7 @@ class HamlibConnection {
 
       const fail = (message: string, cause?: Error) => {
         finish();
+        trace(message);
         reject(new HamlibTransportError(`${this.daemon} ${message}.`, { cause }));
         socket.destroy();
       };
@@ -163,6 +196,7 @@ class HamlibConnection {
             if (buffer.trim()) fail("sent unexpected extra data");
             else {
               finish();
+              trace();
               resolve(lines);
             }
             return;
@@ -215,10 +249,12 @@ export class HamlibReceiver {
 
   private constructor(private connection: HamlibConnection, private readonly vfo: ReceiveVfo) {}
 
-  static async connect(host: string, port: number, vfo: ReceiveVfo, signal?: AbortSignal): Promise<HamlibReceiver> {
-    const connection = await HamlibConnection.connect({ host, port }, "rigctld", signal);
+  static async connect(host: string, port: number, vfo: ReceiveVfo, signal?: AbortSignal,
+    trace?: TraceHamlib): Promise<HamlibReceiver> {
+    const connection = await HamlibConnection.connect({ host, port }, "rigctld", signal, trace);
     try {
       const reply = await connection.line("\\chk_vfo");
+      checkCatTransport(reply, "Could not check rigctld VFO addressing");
       if (reply !== "1" && reply !== "CHKVFO 1") {
         throw new Error(`rigctld must be started with --vfo (response: ${reply}).`);
       }
@@ -231,9 +267,14 @@ export class HamlibReceiver {
 
   async requireHardware(): Promise<void> {
     const reply = await this.connection.extended("\\get_info");
+    checkCatTransport(reply.at(-1), "Could not identify the rigctld backend");
     if (reply.some((line) => /^Info:.*\bdummy\b/i.test(line))) {
       throw new Error("Hamlib is running the Dummy radio at this address. Start the hardware rigctld daemon.");
     }
+  }
+
+  requirePttDisabled(): Promise<void> {
+    return this.connection.requirePttMode("None");
   }
 
   async testConnection(expectedModel?: number) {
@@ -390,6 +431,7 @@ export class HamlibReceiver {
     }
     const caps = await this.connection.extended("\\dump_caps", 64 * 1024);
     const vfos = caps.find((line) => line.startsWith("VFO list:"))?.slice("VFO list:".length).trim().split(/\s+/) ?? [];
+    checkCatTransport(caps.at(-1), "Could not read the Hamlib split capabilities");
     if (caps.at(-1) !== "RPRT 0" || !vfos.includes(this.vfo) || !vfos.includes(txVfo) ||
         !caps.some((line) => /^Has targetable VFO:\s*Y$/i.test(line)) ||
         !caps.some((line) => /^Can set Split VFO:\s*Y$/i.test(line)) ||
@@ -402,30 +444,36 @@ export class HamlibReceiver {
     if (ft991 && (this.vfo !== "VFOA" || txVfo !== "VFOB")) {
       throw new Error("The FT-991A uses VFO A for split receive and VFO B for split transmit.");
     }
-    if (!await this.addressedRadioReceiving(ft991)) throw new Error("Release PTT to start split CAT.");
     this.addressedSplit = { txVfo, txIntervalMs: txIntervalSeconds * 1000, previousVfo, previousSplit,
       ft991, changed: false, ready: false };
   }
 
-  get canResumeSplit() {
-    return this.addressedSplit?.ft991 === true && this.addressedSplit.ready;
+  get needsSplitRestore() {
+    return this.addressedSplit?.changed === true || this.split?.vfoChanged === true || this.split?.splitChanged === true;
   }
 
   async reconnectSplit(endpoint: HamlibEndpoint) {
-    const state = this.addressedSplit;
-    if (!state?.ft991 || !state.ready) throw new Error("This split CAT session cannot be resumed.");
-    const fresh = await HamlibReceiver.connect(endpoint.host, endpoint.port, this.vfo);
+    const fresh = await HamlibReceiver.connect(endpoint.host, endpoint.port, this.vfo, undefined, this.connection.trace);
     try {
+      await fresh.requirePttDisabled();
       await fresh.requireHardware();
-      if (await fresh.readModel() !== this.modelName) throw new Error("The Hamlib radio changed during the pass.");
-      const split = await fresh.readAddressedSplit(this.vfo);
-      if (!split.enabled || split.txVfo !== state.txVfo || await fresh.readCurrentVfo() !== this.vfo ||
-          await fresh.readFt991Setting("FT") !== "1") {
-        throw new Error("The radio's split or VFO selection changed. Check the radio before restarting CAT.");
+      if (await fresh.readModel() !== this.modelName || fresh.modelId !== this.modelId) {
+        throw new Error("The Hamlib radio changed during the pass.");
       }
-      const rxHz = await fresh.readAddressedFrequency(this.vfo);
-      state.txHz = await fresh.readAddressedFrequency(state.txVfo);
-      this.lastFrequencyHz = rxHz;
+      // The daemon may have reopened the radio and an interrupted write may
+      // have reached it. Reapply both sides while keeping the original state
+      // for cleanup when the pass ends.
+      if (this.addressedSplit) {
+        this.addressedSplit.ready = false;
+        this.addressedSplit.txHz = undefined;
+        this.addressedSplit.txUpdatedAt = undefined;
+      }
+      if (this.split) {
+        this.split.preparing = true;
+        this.split.txHz = undefined;
+        this.split.txUpdatedAt = undefined;
+      }
+      this.lastFrequencyHz = undefined;
       this.connection.close();
       this.connection = fresh.connection;
     } catch (error) {
@@ -460,6 +508,7 @@ export class HamlibReceiver {
   private async addressedRadioReceiving(ft991: boolean) {
     if (ft991) return await this.readFt991Setting("TX") === "0";
     const reply = await this.connection.extended(`t ${this.vfo}`);
+    checkCatTransport(reply.at(-1), "Could not read the radio transmit status");
     const ptt = reply.find((line) => /^PTT:\s*[0-3]$/.test(line));
     if (reply.at(-1) !== "RPRT 0" || !ptt) throw new Error("This backend could not confirm receive state. Split CAT stopped.");
     return ptt.endsWith("0");
@@ -471,6 +520,7 @@ export class HamlibReceiver {
     signal?.throwIfAborted();
     beforeWrite?.();
     const reply = await this.connection.line(command);
+    checkCatTransport(reply, `Split CAT could not complete ${command}`);
     if (reply !== "RPRT 0") throw new Error(`Split CAT rejected ${command} (${reply}).`);
     return true;
   }
@@ -689,6 +739,7 @@ export class HamlibReceiver {
     if (!await this.addressedRadioReceiving(true)) return false;
     signal?.throwIfAborted();
     const reply = await this.connection.extended("\\send_raw 0 SV;");
+    checkCatTransport(reply.at(-1), "Could not confirm the FT-991A VFO swap");
     if (reply.at(-1) !== "RPRT 0") throw new Error("The FT-991A did not accept the VFO swap.");
     return true;
   }
@@ -717,7 +768,12 @@ export class HamlibReceiver {
     if (!preset || (!usbData && !fmPacket && !passModePattern.test(preset)) ||
         !/^FT-991A?$/i.test(await this.readModel())) return;
     const catMode = usbData ? "PKTUSB" : fmPacket ? "PKTFM" : preset;
-    const matchesMode = (actual: string) => actual === catMode || (fmPacket && actual === "FM-D");
+    const expectedCode = ft991ModeCodes[preset];
+    // A raw swap can leave Hamlib's addressed mode readback reflecting the
+    // previous contents of VFO A. Check the radio's physical VFO registers.
+    const register = vfo === await this.readCurrentVfo() ? "IF" : "OI";
+    const modeMatches = async () => await this.readFt991ModeCode(register) === expectedCode &&
+      (!usbData || (await this.readModeDetails(vfo)).passband === 3000);
 
     if (usbData || fmPacket || preset === "FM" || preset === "FMN") {
       if (await this.readFt991Setting("TX") !== "0") throw new Error("Release PTT before configuring the FT-991A.");
@@ -742,16 +798,14 @@ export class HamlibReceiver {
       }
     }
     signal?.throwIfAborted();
-    const current = await this.readModeDetails(vfo);
-    if (matchesMode(current.mode) && (!usbData || current.passband === 3000)) return;
+    if (await modeMatches()) return;
     signal?.throwIfAborted();
     const reply = await this.connection.line(`M ${vfo} ${catMode} ${usbData ? 3000 : 0}`);
     if (reply === "RPRT -5" || reply === "RPRT -6") {
       throw new HamlibTransportError(`FT-991 CAT could not set ${preset} on ${vfo} (${reply}).`);
     }
     if (reply !== "RPRT 0") throw new Error(`FT-991 CAT rejected ${preset} on ${vfo} (${reply}).`);
-    const applied = await this.readModeDetails(vfo);
-    if (!matchesMode(applied.mode) || (usbData && applied.passband !== 3000)) {
+    if (!await modeMatches()) {
       throw new Error(`FT-991 CAT did not confirm ${preset} on ${vfo}.`);
     }
   }
@@ -805,6 +859,7 @@ export class HamlibReceiver {
   private async ft817IsReceiving(): Promise<boolean> {
     // A raw TX-status read works with rigctld -P NONE and bypasses the PTT cache.
     const response = await this.connection.extended("\\send_raw 1 0xaa:0xbb:0xcc:0xdd:0xf7");
+    checkCatTransport(response.at(-1), "Could not read the FT-817ND transmit status");
     const status = response.find((line) => /^Send raw answer:/i.test(line))?.match(/^Send raw answer:\s*(0x[\da-f]{2})$/i);
     if (response.at(-1) !== "RPRT 0" || !status) {
       throw new Error("Could not read the FT-817ND transmit status. CAT tuning stopped.");
@@ -818,12 +873,14 @@ export class HamlibReceiver {
     signal?.throwIfAborted();
     onAttempt?.();
     const reply = await this.connection.line(command);
+    checkCatTransport(reply, `FT-817ND CAT could not complete ${command}`);
     if (reply !== "RPRT 0") throw new Error(`FT-817ND CAT rejected ${command} (${reply}).`);
     return true;
   }
 
   private async readFt817Vfo(): Promise<Ft817Vfo> {
     const vfo = await this.connection.line("v");
+    checkCatTransport(vfo, "Could not read the FT-817ND VFO");
     if (vfo !== "VFOA" && vfo !== "VFOB") throw new Error(`Select VFO mode on the FT-817ND (radio reported ${vfo}).`);
     return vfo;
   }
@@ -849,6 +906,7 @@ export class HamlibReceiver {
     const currentVfo = await this.readFt817Vfo();
     if (!split.previous) {
       const state = await this.connection.extended("s currVFO");
+      checkCatTransport(state.at(-1), "Could not read the FT-817ND split setting");
       const enabled = state.find((line) => /^Split:\s*[01]$/.test(line));
       if (state.at(-1) !== "RPRT 0" || !enabled) throw new Error("Could not read the FT-817ND split setting.");
       split.previous = { vfo: currentVfo, enabled: enabled.endsWith("1") };
